@@ -1,0 +1,94 @@
+{
+  "_README": "EXAMPLE routing table — the output of a bake-off, consumed at runtime to pick a model per task ('slot'). Values here are illustrative, not from a real run. Generate your own with: `orchestrator-eval run` → judge → `orchestrator-eval finalize`, then paste the suggested block here. Scores are 0-100. `model` may be a real id, the sentinel 'TO_BE_BAKED' (pre-bake-off), or 'queue-for-human' (route to a human/frontier step). See schemas/routing.schema.json.",
+
+  "entity_extraction": {
+    "model": "ollama/qwen3:8b",
+    "fallback_model": "ollama/gemma3:4b",
+    "judge_model": "frontier-judge",
+    "last_baked_at": "2026-06-15T00:00:00+00:00",
+    "p50_quality_score": 97.0,
+    "p50_combined_score": 94.9,
+    "p50_latency_ms": 1400,
+    "quality_pct_of_judge": 97.0,
+    "cost_per_call_usd": 0,
+    "rationale": "Local model at 97% of judge quality. Near-deterministic task — low variance across N=5 samples."
+  },
+
+  "relevance_triage": {
+    "model": "ollama/qwen3:8b",
+    "fallback_model": "ollama/gemma3:4b",
+    "judge_model": "frontier-judge",
+    "last_baked_at": "2026-06-15T00:00:00+00:00",
+    "p50_quality_score": 87.0,
+    "p50_combined_score": 87.9,
+    "p50_latency_ms": 2600,
+    "quality_pct_of_judge": 87.0,
+    "cost_per_call_usd": 0,
+    "rationale": "87% of judge. Known weakness: long items where the relevant part comes last. Watch this slot's drift in the audit."
+  },
+
+  "sentiment_classification": {
+    "model": "ollama/gemma3:4b",
+    "fallback_model": "ollama/qwen3:8b",
+    "judge_model": "frontier-judge",
+    "last_baked_at": "2026-06-15T00:00:00+00:00",
+    "p50_quality_score": 85.0,
+    "p50_combined_score": 86.5,
+    "p50_latency_ms": 2200,
+    "quality_pct_of_judge": 85.0,
+    "cost_per_call_usd": 0,
+    "rationale": "85% of judge, fast. Known failure mode: sarcasm read as praise — keep a frontier fallback if a wrong label is costly."
+  },
+
+  "schema_extraction": {
+    "model": "ollama/gemma3:4b",
+    "fallback_model": "ollama/qwen3:8b",
+    "judge_model": "frontier-judge",
+    "last_baked_at": "2026-06-15T00:00:00+00:00",
+    "p50_quality_score": 94.0,
+    "p50_combined_score": 89.8,
+    "p50_latency_ms": 4200,
+    "quality_pct_of_judge": 94.0,
+    "cost_per_call_usd": 0,
+    "rationale": "94% of judge. Caveat: sometimes adds a sentence around the JSON — parse defensively."
+  },
+
+  "summary_synthesis": {
+    "model": "anthropic/claude-sonnet-4-6",
+    "fallback_model": "ollama/qwen3:8b",
+    "judge_model": "frontier-judge",
+    "last_baked_at": "2026-06-15T00:00:00+00:00",
+    "p50_quality_score": 95.0,
+    "p50_combined_score": 87.5,
+    "p50_latency_ms": 6000,
+    "quality_pct_of_judge": 95.0,
+    "cost_per_call_usd": 0.0049,
+    "rationale": "Tier-1 frontier model clears the 95% bar where the local models fell short. Cheaper than top-tier; routed here in tiered mode."
+  },
+
+  "document_qa": {
+    "model": "ollama/qwen3:8b",
+    "fallback_model": "ollama/gemma3:4b",
+    "judge_model": "frontier-judge",
+    "last_baked_at": "2026-06-15T00:00:00+00:00",
+    "p50_quality_score": 91.0,
+    "p50_combined_score": 90.7,
+    "p50_latency_ms": 1800,
+    "quality_pct_of_judge": 91.0,
+    "cost_per_call_usd": 0,
+    "rationale": "91% of judge, fast. Known weakness: long documents — send those to a stronger tier."
+  },
+
+  "code_edit": {
+    "model": "queue-for-human",
+    "fallback_model": "ollama/qwen3:8b",
+    "judge_model": "frontier-judge",
+    "last_baked_at": null,
+    "p50_quality_score": null,
+    "p50_combined_score": null,
+    "p50_latency_ms": null,
+    "quality_pct_of_judge": null,
+    "cost_per_call_usd": 0,
+    "rationale": "NOT YET BAKED. High-stakes; routed to an interactive/frontier step until a bake-off shows a candidate clears the bar. The sentinel tells the runtime to queue, not auto-route."
+  }
+}
