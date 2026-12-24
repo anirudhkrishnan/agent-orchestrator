@@ -95,6 +95,7 @@ python -m orchestrator.evaluation init-baselines data/evaluation/runs/<timestamp
 
 # Phase 2 — your judge model opens baselines.json and writes a
 #           gold-standard answer in each (task_id, scenario_id) slot
+#           (prepare-batch stops while one is empty)
 
 # Phase 2.5 — bundle baselines + candidate outputs into judge-batch.json
 python -m orchestrator.evaluation prepare-batch data/evaluation/runs/<timestamp> --judge <judge-id>
@@ -103,14 +104,19 @@ python -m orchestrator.evaluation prepare-batch data/evaluation/runs/<timestamp>
 #           scoring BOTH the baseline and the candidate per item
 
 # Phase 4 — produce REPORT.md (leaderboards + routing.json suggestion + matrix)
+#           Stops with exit 3 if an answer has no score or is missing from
+#           judge-batch.json, if scores look copied, or if an empty answer got points
 python -m orchestrator.evaluation finalize data/evaluation/runs/<timestamp>
 ```
 
 If you skip the baseline steps (1.5 → 2 → 2.5), `prepare-batch` still works
 without `baselines.json` — it emits the no-baseline variant of the judge
 instructions, the judge scores candidates only, and the resulting REPORT.md
-omits the `% of Judge` column and the delegation matrix. Everything else
+omits the `% of Judge` column and the delegation matrix (`finalize` ignores
+gold scores that the judge adds anyway). Everything else
 (per-task leaderboards, winners, routing.json suggestion) still renders.
+If you already ran `init-baselines`, move the unfilled file out of the run
+directory first.
 
 ### Design rationale: why baselines
 
@@ -421,7 +427,8 @@ elsewhere, and re-run `finalize` against it.
 | `__main__.py` | `python -m orchestrator.evaluation` entry point                      |
 | `tasks.py`    | Pydantic models + YAML loader                                        |
 | `runner.py`   | Sequential RAM-aware candidate execution against Ollama              |
-| `batch.py`    | Build `judge-batch.json` + write baselines.json skeleton             |
+| `batch.py`    | Write baselines.json skeleton, build `judge-batch.json`, read a judged run |
+| `integrity.py` | Score-integrity gate: skipped answers, copied scores, points for empty answers |
 | `scoring.py`  | Pure functions: speed bin, combined, baseline pct, delegation tiers  |
 | `report.py`   | Markdown report generation (with delegation matrix when baselined)   |
 | `cli.py`      | Four-phase CLI: `run`, `init-baselines`, `prepare-batch`, `finalize` |

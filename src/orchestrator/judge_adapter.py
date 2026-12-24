@@ -17,13 +17,15 @@ install). It talks to ANY OpenAI-compatible `/chat/completions` endpoint:
 
 You can also bring your own judge entirely: the protocol is just files (read
 judge-batch.json, write judge-scores.json). Either way, `finalize` runs the
-score-integrity gate, so a lazy judge can't slip stamped/empty scores through.
+score-integrity gate, so a lazy judge can't slip skipped answers or stamped/empty
+scores through.
 
 Transient judge failures (timeouts, HTTP 429/5xx, unparseable replies) are retried
 with exponential backoff. Items that still fail after every attempt are tagged
-`"judge_error": true` in judge-scores.json, tallied, and reported — and the adapter
-exits non-zero so a partially-judged run is not finalized by accident (pass
-`--allow-errors` to exit 0 anyway; failed items carry zero scores).
+`"judge_error": true` in judge-scores.json and hold a placeholder 0; a gold answer
+that fails gets no score at all. Both are tallied and reported, and the adapter exits
+non-zero (pass `--allow-errors` to exit 0 anyway). Either way `finalize` refuses the
+run until every answer has a real score.
 
 NOTE on gold baselines: for strict anti-anchoring, author the gold baselines (the
 `baselines.json` skeleton from `init-baselines`) with a strong model BEFORE candidates are
@@ -44,9 +46,12 @@ from pathlib import Path
 
 import httpx
 
+from orchestrator.evaluation.integrity import first_few, usable_score
+
 _SYSTEM = "You are a precise JSON-only evaluation judge."
 _MAX_ATTEMPTS = 3
 _BACKOFF_SECONDS = 1.0  # doubles per retry: 1s, 2s
+_MAX_OVERSHOOT = 110
 _FENCE_RE = re.compile(r"```json\s*(.*?)```", re.DOTALL | re.IGNORECASE)
 
 
@@ -134,32 +139,40 @@ def _extract_json(text: str) -> dict:
     raise JudgeError("no JSON object found in judge reply")
 
 
+def _capped(value: object) -> object:
+    """A little over 100 means "better than the gold answer": 100. The rest stays as it is."""
+    try:
+        return 100 if 100 < float(value) <= _MAX_OVERSHOOT else value  # type: ignore[arg-type]
+    except (TypeError, ValueError, OverflowError):
+        return value
+
+
 def _parse_scores(text: str, dimensions: list[dict]) -> dict:
     """Extract {dim: int} from the model's reply and compute the weighted mean.
 
     Defensive: prefers a ```json fence, else a brace-balanced scan (see
-    `_extract_json`); clamps each score to 0-100.
+    `_extract_json`).
 
     Raises:
-        JudgeError: if extraction fails or more than half of the expected
-            dimensions are missing — those are judge failures to retry, not
-            legitimate zero scores.
+        JudgeError: if extraction fails or any expected dimension lacks a number
+            from 0 to 100 (see `_capped`) — those are judge failures to retry,
+            not legitimate zero scores.
     """
     raw = _extract_json(text)
     scores_in = raw.get("scores", raw)
     if not isinstance(scores_in, dict):
         raise JudgeError("judge reply JSON has no usable 'scores' object")
     scores: dict[str, int] = {}
-    missing = 0
+    unusable: list[str] = []
     for d in dimensions:
-        v = scores_in.get(d["name"])
-        try:
-            scores[d["name"]] = max(0, min(100, int(round(float(v)))))
-        except (TypeError, ValueError):
-            scores[d["name"]] = 0
-            missing += 1
-    if missing * 2 > len(dimensions):
-        raise JudgeError(f"judge reply missing {missing}/{len(dimensions)} dimensions")
+        value = scores_in.get(d["name"])
+        score = usable_score(_capped(value))
+        if score is None:
+            unusable.append(f"{d['name']}: {value!r}")
+        else:
+            scores[d["name"]] = round(score)
+    if unusable:
+        raise JudgeError(f"judge reply has no score from 0 to 100 for {', '.join(unusable)}")
     mean = sum(scores[d["name"]] * float(d["weight"]) for d in dimensions)
     return {"scores": scores, "mean_quality_score": round(mean, 2),
             "notes": str(raw.get("notes", ""))[:200]}
@@ -263,7 +276,8 @@ def main(argv: list[str] | None = None) -> int:
                         "auto-retried without the key either way).")
     p.add_argument("--allow-errors", action="store_true",
                    help="Exit 0 even if some items could not be judged. Failed items keep "
-                        "zero scores and a judge_error tag in judge-scores.json.")
+                        "zero scores and a judge_error tag in judge-scores.json; "
+                        "`finalize` still refuses the run until they have real scores.")
     args = p.parse_args(argv)
 
     if args.temperature.strip().lower() == "none":
@@ -292,6 +306,13 @@ def main(argv: list[str] | None = None) -> int:
               "batches from `orchestrator-eval prepare-batch`. For audit batches, follow the "
               "instructions_for_judge embedded in judge-batch.json; see "
               "src/orchestrator/audit/README.md.", file=sys.stderr)
+        return 2
+
+    without = [str(it.get("item_id")) for it in items if not it.get("quality_dimensions")]
+    if without:
+        print(f"[judge] no quality_dimensions to score these answers on: {first_few(without)}. A "
+              f"batch made by hand needs quality_dimensions, task_description and scenario_input "
+              f"in each item, as `orchestrator-eval prepare-batch` writes them.", file=sys.stderr)
         return 2
 
     client = _JudgeClient(args.base_url, api_key, args.model, args.timeout, temperature)
@@ -324,11 +345,10 @@ def main(argv: list[str] | None = None) -> int:
                         _score_prompt({**it, "baseline_output": None}, it["baseline_output"], dims), dims)
                 except Exception as e:  # noqa: BLE001 — omit, never fabricate
                     # A fabricated 100 would silently deflate % of judge for every
-                    # candidate in the cell; downstream handles baseline-absent
-                    # (renders % of judge as None), so omit and warn instead.
+                    # candidate in the cell, so omit it. `finalize` stops on the gap.
                     baseline_cache[key] = None
                     print(f"[judge] WARNING: baseline for {key} could not be judged ({e}); "
-                          f"baseline_scores omitted — % of judge unavailable for this cell.",
+                          f"baseline_scores omitted.",
                           file=sys.stderr)
             if baseline_cache[key] is not None:
                 entry["baseline_scores"] = baseline_cache[key]
@@ -339,16 +359,27 @@ def main(argv: list[str] | None = None) -> int:
     out = args.run_dir / "judge-scores.json"
     out.write_text(json.dumps(scores, indent=2))
     print(f"[judge] wrote {out} ({len(scores)} scores).", file=sys.stderr)
-    if n_failed:
-        print(f"[judge] {n_failed}/{len(items)} items FAILED (tagged judge_error in {out.name}).", file=sys.stderr)
+    n_gold_failed = sum(1 for gold in baseline_cache.values() if gold is None)
+    if n_failed or n_gold_failed:
+        if n_failed:
+            print(f"[judge] {n_failed}/{len(items)} items FAILED (tagged judge_error in {out.name}).", file=sys.stderr)
+        if n_gold_failed:
+            print(f"[judge] {n_gold_failed} gold answer(s) FAILED (no baseline_scores in {out.name}).", file=sys.stderr)
+        print("[judge] do NOT finalize this run — `finalize` refuses it until every answer "
+              "has a real score. Re-run the judge once the endpoint recovers, or score what "
+              "failed another way:", file=sys.stderr)
+        if n_failed:
+            print("[judge]   answer: fill in its score and remove its judge_error tag.", file=sys.stderr)
+        if n_gold_failed:
+            print("[judge]   gold answer: add baseline_scores to every item of its scenario.", file=sys.stderr)
         if args.allow_errors:
-            print("[judge] --allow-errors set: exiting 0 anyway; failed items score 0.", file=sys.stderr)
+            print("[judge] --allow-errors set: exiting 0 anyway.", file=sys.stderr)
             return 0
-        print("[judge] do NOT finalize this run — failed items carry zero scores and would "
-              "poison the results. Re-run the judge once the endpoint recovers, or pass "
-              "--allow-errors to accept the gaps.", file=sys.stderr)
         return 1
-    print(f"[judge] Next: orchestrator-eval finalize {args.run_dir}", file=sys.stderr)
+    if (args.run_dir / "manifest.json").exists():
+        print(f"[judge] Next: orchestrator-eval finalize {args.run_dir}", file=sys.stderr)
+    else:  # collected by hand, so there is nothing for `finalize` to report on
+        print("[judge] Next: pass this folder to orchestrator-tiered as the second folder.", file=sys.stderr)
     return 0
 
 

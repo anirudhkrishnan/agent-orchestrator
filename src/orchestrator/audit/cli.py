@@ -32,6 +32,8 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
+from orchestrator.evaluation.integrity import first_few
+
 from .config import init_audit_config_skeleton, load_audit_config
 from .correctness import run_correctness_audit
 from .effects import compute_effects_report
@@ -274,7 +276,7 @@ def _cmd_finalize(args: argparse.Namespace) -> int:
             config_anchor=anchor,
             now=now,
         )
-    except FileNotFoundError as e:
+    except (FileNotFoundError, ValueError) as e:
         print(f"[audit] {e}", file=sys.stderr)
         return 2
 
@@ -294,12 +296,14 @@ def _cmd_finalize(args: argparse.Namespace) -> int:
     #   3 = correctness failed (incomplete scope, unexpected model, no traffic…)
     #   4 = quality drift past the RE-BAKE line
     #   5 = a baked, in-scope slot could not be verified — insufficient samples
-    #       to assess drift, OR no quality_pct_of_judge baseline in routing.json
-    #       (either way, "unverified" must not read as "healthy")
+    #       to assess drift, OR samples that the judge skipped, OR no
+    #       quality_pct_of_judge baseline in routing.json
+    #       (in every case, "unverified" must not read as "healthy")
     rebake = quality.needs_rebake()
     warn = quality.needs_warn()
     insufficient = quality.insufficient_samples()
     no_baseline = quality.missing_baseline()
+    not_scored = quality.not_fully_scored()
     if rebake:
         print(f"[audit] RE-BAKE recommended for: {', '.join(rebake)}")
     elif warn:
@@ -315,6 +319,15 @@ def _cmd_finalize(args: argparse.Namespace) -> int:
             f"[audit] ⚠️  NO BASELINE to assess drift on: {', '.join(no_baseline)} "
             f"— routing.json has no quality_pct_of_judge for these slots; they "
             f"are unverified, not healthy.",
+            file=sys.stderr,
+        )
+    if not_scored:
+        ids = [sid for s in quality.slots for sid in s.unscored_ids]
+        print(
+            f"[audit] ⚠️  NOT FULLY SCORED: {', '.join(not_scored)} — these slots are "
+            f"unverified, not healthy. Give each of these samples exactly one score "
+            f"from 0 to 100 in {out_dir / 'judge-scores.json'}, then finalize again: "
+            f"{first_few(ids)}",
             file=sys.stderr,
         )
     # Effects-accounting flags belong in the verdict summary, not stderr-only.
@@ -337,10 +350,10 @@ def _cmd_finalize(args: argparse.Namespace) -> int:
     if rebake:
         print("[audit] VERDICT: quality drift past re-bake line — exit 4", file=sys.stderr)
         return 4
-    if insufficient or no_baseline:
+    if quality.unverified():
         print(
-            "[audit] VERDICT: unverified slots (insufficient samples / missing "
-            "baseline) — exit 5",
+            "[audit] VERDICT: unverified slots (insufficient samples / skipped "
+            "samples / missing baseline) — exit 5",
             file=sys.stderr,
         )
         return 5

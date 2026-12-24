@@ -140,6 +140,57 @@ def test_finalize_exit5_on_unverified_slot(
     assert "INSUFFICIENT SAMPLES" in capsys.readouterr().err
 
 
+def test_finalize_exit5_when_the_judge_skipped_a_sample(
+    tmp_path: Path, tmp_db: Path, fixed_now: datetime, audit_cfg, capsys
+):
+    """Regression: a live answer without a score was left out of the mean, and
+    the audit passed on the rest."""
+    cfg_path = tmp_path / "audit-cfg.yaml"
+    write_yaml_config(cfg_path, audit_cfg.model_copy(update={"sample_rate": 1.0}))
+    sids = []
+    for slot, model in [
+        ("entity_extraction", "ollama/gemma4:e4b"),
+        ("relevance_triage", "ollama/qwen3:8b"),
+        ("summary_synthesis", "ollama/qwen3:8b"),
+    ]:
+        seed_decisions(slot=slot, selected_model=model, n=3, base_time=fixed_now)
+        sids += seed_samples(
+            app_name="test-app", slot=slot, candidate_model=model,
+            n=3, base_time=fixed_now,
+        )
+    audit_main(["run", "--app", "test-app", "--config", str(cfg_path)])
+    run_dir = next(iter((audit_cfg.out_dir / "test-app").iterdir()))
+    finalize = ["finalize", "--app", "test-app", "--config", str(cfg_path)]
+
+    # No scores at all: the samples are there, so the router is not to blame.
+    write_judge_scores(run_dir / "judge-scores.json", scores_by_sample={})
+    assert audit_main(finalize) == 5
+    assert "INSUFFICIENT SAMPLES" not in capsys.readouterr().err
+    assert "check that your router" not in (run_dir / "AUDIT-REPORT.md").read_text()
+
+    write_judge_scores(run_dir / "judge-scores.json", scores_by_sample={s: 97.0 for s in sids[1:]})
+    assert audit_main(finalize) == 5
+    err = capsys.readouterr().err
+    assert "NOT FULLY SCORED: entity_extraction " in err
+    assert sids[0] in err  # which answer to score
+    assert "relevance_triage" not in err
+    body = (run_dir / "AUDIT-REPORT.md").read_text()
+    assert "2 of 3" in body
+    assert "n/a (unscored)" in body
+    assert "UNVERIFIED" in body
+    assert "while staying at" not in body  # the headline claims no quality either
+
+    # A file that is no list of scores is a clear message, not a traceback.
+    for content in ("[1,", '{"scores": []}'):
+        (run_dir / "judge-scores.json").write_text(content)
+        assert audit_main(finalize) == 2
+        assert "judge-scores.json" in capsys.readouterr().err
+
+    # The same run passes once that answer has its score.
+    write_judge_scores(run_dir / "judge-scores.json", scores_by_sample={s: 97.0 for s in sids})
+    assert audit_main(finalize) == 0
+
+
 def test_finalize_exit5_on_missing_baseline(
     tmp_path: Path, tmp_db: Path, fixed_now: datetime, audit_cfg, capsys
 ):

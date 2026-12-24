@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from orchestrator.evaluation.batch import (
     BaselinesFile,
@@ -258,7 +259,8 @@ def test_prepare_judge_batch_uses_with_baseline_instructions(tmp_path: Path):
     assert "0-100" in instr
 
 
-def test_prepare_judge_batch_empty_baseline_string_treated_as_unfilled(tmp_path: Path):
+@pytest.mark.parametrize("unfilled", ["", " \n"])
+def test_prepare_judge_batch_empty_baseline_string_treated_as_unfilled(tmp_path: Path, unfilled):
     """Empty strings in baselines.json are skeleton slots, not real baselines.
 
     The batch should not flag these items as having a baseline (the judge
@@ -268,7 +270,7 @@ def test_prepare_judge_batch_empty_baseline_string_treated_as_unfilled(tmp_path:
     baselines = BaselinesFile(
         judge_name="frontier-judge",
         produced_at="2026-06-15T01:00:00+00:00",
-        baselines={"tk1": {"s1": ""}},  # unfilled skeleton entry
+        baselines={"tk1": {"s1": unfilled}},  # unfilled skeleton entry
     )
     (run_dir / "baselines.json").write_text(baselines.model_dump_json(indent=2))
     batch_path = prepare_judge_batch(run_dir)
@@ -285,3 +287,9 @@ def test_prepare_judge_batch_raises_on_malformed_baselines(tmp_path: Path):
     (run_dir / "baselines.json").write_text("not valid json {")
     with pytest.raises(ValueError, match="Malformed baselines"):
         prepare_judge_batch(run_dir)
+
+
+@pytest.mark.parametrize("baselines", [[], None, {"entity_extraction": ["an answer"]}])
+def test_baselines_file_of_another_shape_is_refused(baselines):
+    with pytest.raises(ValidationError):
+        BaselinesFile(judge_name="j", produced_at="2026-06-15T00:00:00+00:00", baselines=baselines)

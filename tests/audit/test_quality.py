@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import json
 from datetime import datetime, timedelta
 from pathlib import Path
 
+import pytest
+
 from orchestrator.audit import AuditConfig, finalize_quality, prepare_quality_batch
-from orchestrator.audit.quality import _classify_alert
+from orchestrator.audit.quality import QualityReport, SlotQuality, _classify_alert
 
 from .conftest import seed_samples, write_judge_scores
 
@@ -233,6 +236,119 @@ def test_finalize_quality_triggers_rebake_below_threshold(
     assert "entity_extraction" in quality.needs_rebake()
 
 
+def _finalize_with_scores(
+    audit_cfg, tmp_path, fixed_now, scores: list, *, more_entries: list | None = None
+) -> SlotQuality:
+    """Audit five samples of entity_extraction; `scores` go to the first ones.
+
+    `more_entries` go to the end of the judge's file as they are."""
+    cfg = audit_cfg.model_copy(update={"sample_rate": 1.0})
+    sids = seed_samples(
+        app_name="test-app",
+        slot="entity_extraction",
+        candidate_model="ollama/gemma4:e4b",
+        n=5,
+        base_time=fixed_now,
+    )
+    out_dir = tmp_path / "audit-run"
+    prepare_quality_batch(cfg, out_dir=out_dir, now=fixed_now + timedelta(hours=5))
+    scores_path = out_dir / "judge-scores.json"
+    write_judge_scores(scores_path, scores_by_sample=dict(zip(sids, scores)))
+    entries = json.loads(scores_path.read_text())
+    scores_path.write_text(json.dumps(entries + (more_entries or [])))
+    quality = finalize_quality(cfg, out_dir=out_dir, now=fixed_now + timedelta(hours=5))
+    slot = next(s for s in quality.slots if s.slot == "entity_extraction")
+    assert (slot.slot in quality.unverified()) == (slot.alert == "unscored")
+    return slot
+
+
+@pytest.mark.parametrize("others", [97.0, 90.0, 70.0])  # fine, below warn, below re-bake
+def test_finalize_quality_gives_no_verdict_while_a_score_is_missing(
+    audit_cfg: AuditConfig, tmp_db: Path, tmp_path: Path, fixed_now: datetime, others
+):
+    """Regression: the other samples' mean decided, but the last score can turn it around."""
+    slot = _finalize_with_scores(audit_cfg, tmp_path, fixed_now, [others] * 4)
+    assert (slot.n_samples, slot.unscored_ids) == (4, ["entity_extraction-4"])
+    assert slot.alert == "unscored"
+
+
+def test_finalize_quality_without_any_score_is_not_a_lack_of_samples(
+    audit_cfg: AuditConfig, tmp_db: Path, tmp_path: Path, fixed_now: datetime
+):
+    """The samples are there, so "check your router" would be the wrong advice."""
+    slot = _finalize_with_scores(audit_cfg, tmp_path, fixed_now, [])
+    assert (slot.n_samples, len(slot.unscored_ids)) == (0, 5)
+    assert slot.alert == "unscored"
+
+
+@pytest.mark.parametrize("no_score", [None, "n/a", -1, pytest.param(10**400, id="huge")])
+def test_finalize_quality_treats_an_unusable_score_as_skipped(
+    audit_cfg: AuditConfig, tmp_db: Path, tmp_path: Path, fixed_now: datetime, no_score
+):
+    slot = _finalize_with_scores(audit_cfg, tmp_path, fixed_now, [97.0] * 4 + [no_score])
+    assert (slot.n_samples, slot.mean_quality) == (4, 97.0)
+    assert slot.unscored_ids == ["entity_extraction-4"]
+    assert slot.alert == "unscored"
+
+
+@pytest.mark.parametrize("score", [0.0, 97.0])
+def test_finalize_quality_treats_a_score_the_judge_failed_on_as_skipped(
+    audit_cfg: AuditConfig, tmp_db: Path, tmp_path: Path, fixed_now: datetime, score
+):
+    """A tagged 0 asked for a re-bake, a tagged 97 passed the audit."""
+    slot = _finalize_with_scores(
+        audit_cfg, tmp_path, fixed_now, [97.0] * 4,
+        more_entries=[
+            {"sample_id": "entity_extraction-4", "mean_quality_score": score, "judge_error": True}
+        ],
+    )
+    assert slot.unscored_ids == ["entity_extraction-4"]
+    assert slot.alert == "unscored"
+
+
+def test_finalize_quality_treats_two_scores_for_one_sample_as_no_score(
+    audit_cfg: AuditConfig, tmp_db: Path, tmp_path: Path, fixed_now: datetime
+):
+    """Both used to count, so one good answer could outvote the others."""
+    slot = _finalize_with_scores(
+        audit_cfg, tmp_path, fixed_now, [97.0] * 5,
+        more_entries=[{"sample_id": "entity_extraction-0", "mean_quality_score": 97.0}],
+    )
+    assert (slot.n_samples, slot.unscored_ids) == (4, ["entity_extraction-0"])
+    assert slot.alert == "unscored"
+
+
+def test_finalize_quality_ignores_entries_that_name_no_sample(
+    audit_cfg: AuditConfig, tmp_db: Path, tmp_path: Path, fixed_now: datetime
+):
+    slot = _finalize_with_scores(
+        audit_cfg, tmp_path, fixed_now, [97.0] * 5,
+        more_entries=["x", None, {"mean_quality_score": 1}, {"sample_id": ["entity_extraction-0"]}],
+    )
+    assert slot.alert == "ok"
+
+
+def test_unverified_slot_shows_every_reason_but_counts_once():
+    """Otherwise the second reason only comes up after the first one is fixed."""
+    slot = SlotQuality(
+        slot="a", n_samples=1, mean_quality=97.0, baseline_pct_of_judge=None,
+        drift_pct=None, alert="unscored", unscored_ids=["a-1"],
+    )
+    report = QualityReport(
+        app_name="test-app", window_start_iso="", window_end_iso="", judge_model="j",
+        warn_threshold_pct=95.0, rebake_threshold_pct=80.0, slots=[slot],
+    )
+    assert report.not_fully_scored() == report.missing_baseline() == report.unverified() == ["a"]
+
+
+def test_finalize_quality_all_samples_scored(
+    audit_cfg: AuditConfig, tmp_db: Path, tmp_path: Path, fixed_now: datetime
+):
+    slot = _finalize_with_scores(audit_cfg, tmp_path, fixed_now, [97.0] * 5)
+    assert (slot.n_samples, slot.unscored_ids) == (5, [])
+    assert slot.alert == "ok"
+
+
 def test_finalize_quality_handles_no_samples_slot(
     audit_cfg: AuditConfig, tmp_db: Path, tmp_path: Path, fixed_now: datetime
 ):
@@ -289,8 +405,6 @@ def test_finalize_quality_missing_judge_scores_raises(
     out_dir.mkdir()
     # Write a batch but no scores.
     prepare_quality_batch(audit_cfg, out_dir=out_dir, now=fixed_now)
-    import pytest
-
     with pytest.raises(FileNotFoundError):
         finalize_quality(audit_cfg, out_dir=out_dir, now=fixed_now)
 

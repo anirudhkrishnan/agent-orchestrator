@@ -28,11 +28,15 @@ Tier numbering:
 """
 from __future__ import annotations
 
+import json
 import statistics
 from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+from orchestrator.evaluation.integrity import answer_score, cell_key
+from orchestrator.evaluation.scoring import sample_count
 
 # ---------------------------------------------------------------------------
 # Prices
@@ -112,99 +116,93 @@ EXAMPLE_WORKFLOWS: dict[str, list[tuple[str, str]]] = {
 # Quality loading helpers
 # ---------------------------------------------------------------------------
 
-def _model_tier_label(model_id: str) -> str | None:
-    """Map a model id from judge-scores.json to a tier label.
+# The tiers that the second run folder counts for.
+FRONTIER_TIERS = ("mid_frontier", "low_frontier")
 
-    Returns ``"mid_frontier"`` / ``"low_frontier"`` for anthropic/* models,
-    ``"oss"`` for ollama/*, or ``None`` to skip (e.g. top-frontier/opus rows).
+
+def _model_tier_label(model_id: str) -> str | None:
+    """Map a model id to a tier label.
+
+    Returns ``"oss"`` for ollama/*, ``"mid_frontier"`` / ``"low_frontier"`` for
+    anthropic/* models, or ``None`` to skip (e.g. top-frontier/opus rows).
     """
+    if model_id.startswith("ollama/"):
+        return "oss"
     if "sonnet" in model_id.lower():
         return "mid_frontier"
     if "haiku" in model_id.lower():
         return "low_frontier"
-    if model_id.startswith("ollama/"):
-        return "oss"
     return None
 
 
-def load_frontier_quality(frontier_run_dir: Path) -> dict[tuple[str, str, str], dict[str, Any]]:
-    """Load per-cell quality for mid/low-frontier models from judge-scores.json.
+def load_cells(run_dir: Path) -> dict[tuple[str, str, str], list[float]]:
+    """The scores of all judged answers in a run folder.
 
-    Reads ``{frontier_run_dir}/judge-scores.json``.  Each item_id has the form::
+    Reads ``{run_dir}/judge-batch.json`` + ``judge-scores.json``.  Identical
+    answers are judged once, so each score counts ``sample_count`` times.  An
+    answer without a score is left out, so run the integrity gate first.
 
-        anthropic/claude-sonnet-4-6::task_id::scenario_id::sample-N
-
-    Returns a dict keyed by ``(task_id, scenario_id, tier_label)`` where
-    ``tier_label`` is ``"mid_frontier"`` or ``"low_frontier"``.  Value::
-
-        {"median": float, "stdev": float, "n": int}
+    Returns a dict keyed by ``(task_id, scenario_id, model)``.
     """
-    import json
-
-    scores_path = frontier_run_dir / "judge-scores.json"
+    batch_path  = run_dir / "judge-batch.json"
+    scores_path = run_dir / "judge-scores.json"
     if not scores_path.exists():
         return {}
     scores: list[dict] = json.loads(scores_path.read_text())
+    if batch_path.exists():
+        items = {i["item_id"]: i for i in json.loads(batch_path.read_text()).get("items", [])}
+    else:
+        # Past the gate only with --skip-integrity: the ids are all there is to go by.
+        items = {s["item_id"]: {"item_id": s["item_id"]} for s in scores}
 
-    grouped: dict[tuple[str, str, str], list[float]] = defaultdict(list)
+    cells: dict[tuple[str, str, str], list[float]] = defaultdict(list)
     for s in scores:
-        parts = s["item_id"].split("::")
-        if len(parts) < 3:
+        item, score = items.get(s["item_id"], {}), answer_score(s)
+        cell = cell_key(item)
+        if cell is None or score is None:
             continue
-        model_id, task_id, scenario_id = parts[0], parts[1], parts[2]
-        label = _model_tier_label(model_id)
-        if label not in ("mid_frontier", "low_frontier"):
-            continue
-        cq = s.get("candidate_scores", {}).get("mean_quality_score")
-        if cq is None:
-            cq = s.get("mean_quality_score")
-        if cq is not None:
-            grouped[(task_id, scenario_id, label)].append(float(cq))
+        model, task_id, scenario_id = cell
+        cells[(task_id, scenario_id, model)].extend([score] * sample_count(item))
+    return dict(cells)
 
-    result: dict[tuple[str, str, str], dict[str, Any]] = {}
-    for key, vals in grouped.items():
-        result[key] = {
+
+def load_frontier_cells(frontier_run_dir: Path) -> dict[tuple[str, str, str], list[float]]:
+    """:func:`load_cells` for the mid/low-frontier models.
+
+    Returns a dict keyed by ``(task_id, scenario_id, tier_label)`` where
+    ``tier_label`` is ``"mid_frontier"`` or ``"low_frontier"``.
+    """
+    cells: dict[tuple[str, str, str], list[float]] = defaultdict(list)
+    for (task_id, scenario_id, model), vals in load_cells(frontier_run_dir).items():
+        label = _model_tier_label(model)
+        if label in FRONTIER_TIERS:
+            cells[(task_id, scenario_id, label)].extend(vals)
+    return dict(cells)
+
+
+def load_frontier_quality(frontier_run_dir: Path) -> dict[tuple[str, str, str], dict[str, Any]]:
+    """Per-cell quality of the mid/low-frontier models.
+
+    Returns a dict keyed like :func:`load_frontier_cells`::
+
+        {"median": float, "stdev": float, "n": int}
+    """
+    return {
+        key: {
             "median": statistics.median(vals),
             "stdev":  statistics.stdev(vals) if len(vals) > 1 else 0.0,
             "n":      len(vals),
         }
-    return result
+        for key, vals in load_frontier_cells(frontier_run_dir).items()
+    }
 
 
 def load_oss_cells(oss_run_dir: Path) -> dict[tuple[str, str, str], list[float]]:
-    """Per-sample quality scores of every local candidate.
-
-    Reads ``{oss_run_dir}/judge-batch.json`` + ``judge-scores.json``.  Identical
-    outputs are judged once, so each score counts ``sample_count`` times.
-
-    Returns a dict keyed by ``(task_id, scenario_id, candidate)``.
-    """
-    import json
-
-    batch_path  = oss_run_dir / "judge-batch.json"
-    scores_path = oss_run_dir / "judge-scores.json"
-    if not batch_path.exists() or not scores_path.exists():
-        return {}
-
-    batch:  dict = json.loads(batch_path.read_text())
-    scores: list[dict] = json.loads(scores_path.read_text())
-
-    # Index batch items by item_id for fast lookup.
-    items_by_id: dict[str, dict] = {i["item_id"]: i for i in batch.get("items", [])}
-
-    cells: dict[tuple[str, str, str], list[float]] = defaultdict(list)
-    for s in scores:
-        item = items_by_id.get(s["item_id"])
-        if item is None or not item["candidate"].startswith("ollama/"):
-            continue
-        cq = s.get("candidate_scores", {}).get("mean_quality_score")
-        if cq is None:
-            cq = s.get("mean_quality_score")
-        if cq is None:
-            continue
-        key = (item["task_id"], item["scenario_id"], item["candidate"])
-        cells[key].extend([float(cq)] * max(1, item.get("sample_count", 1)))
-    return dict(cells)
+    """:func:`load_cells` for the local candidates."""
+    return {
+        key: vals for key, vals in load_cells(oss_run_dir).items()
+        if _model_tier_label(key[2]) == "oss"
+    }
 
 
 def best_oss_candidates(cells: dict[tuple[str, str, str], list[float]]) -> dict[str, str]:

@@ -37,8 +37,14 @@ import json
 import sys
 from pathlib import Path
 
-from .batch import _load_runs_from_dir, init_baselines_skeleton, prepare_judge_batch
-from .integrity import check_score_integrity
+from .batch import (
+    _load_runs_from_dir,
+    init_baselines_skeleton,
+    load_judged_run,
+    missing_gold_answers,
+    prepare_judge_batch,
+)
+from .integrity import check_score_integrity, first_few
 from .report import generate_report
 from .runner import run_evaluation_sync
 from .tasks import load_tasks_yaml
@@ -161,7 +167,8 @@ def build_parser() -> argparse.ArgumentParser:
             "Walks the run directory and emits judge-batch.json with one item per "
             "distinct output of each (candidate, task, scenario). If baselines.json is present, "
             "each item also carries the baseline answer and the judge "
-            "instructions switch to the with-baseline variant."
+            "instructions switch to the with-baseline variant. Stops while a "
+            "gold answer in baselines.json is still empty."
         ),
     )
     p_prep.add_argument(
@@ -203,7 +210,9 @@ def build_parser() -> argparse.ArgumentParser:
             "Override the score-integrity gate. By default `finalize` REFUSES to "
             "produce a report if distinct candidate outputs systematically received "
             "identical scores (the stamped-score signature). "
-            "Only set this if you have confirmed the run is legitimately uniform."
+            "Only set this if you have confirmed the run is legitimately uniform. "
+            "It also lets an empty answer keep its points. "
+            "It does not cover an answer without a score."
         ),
     )
     p_fin.add_argument(
@@ -322,9 +331,23 @@ def _cmd_prepare_batch(args: argparse.Namespace) -> int:
     if not args.run_dir.exists():
         print(f"[evaluation] run-dir does not exist: {args.run_dir}", file=sys.stderr)
         return 2
+    baselines_path = args.run_dir / "baselines.json"
+    missing, n_scenarios = missing_gold_answers(args.run_dir)
+    if missing:
+        print(
+            f"[evaluation] {len(missing)} of {n_scenarios} gold answers in "
+            f"{baselines_path} are empty: {first_few(missing)}.",
+            file=sys.stderr,
+        )
+        print(
+            "   Have the judge fill them in, then re-run prepare-batch. To score "
+            "without gold answers (no % of judge), move baselines.json out of the "
+            "run directory first.",
+            file=sys.stderr,
+        )
+        return 2
     batch_path = prepare_judge_batch(args.run_dir, judge_model=args.judge)
     scores_path = args.run_dir / "judge-scores.json"
-    baselines_path = args.run_dir / "baselines.json"
     print(f"[evaluation] wrote {batch_path}")
     if baselines_path.exists():
         print(f"[evaluation] baselines included from {baselines_path}")
@@ -344,8 +367,8 @@ def _cmd_prepare_batch(args: argparse.Namespace) -> int:
 def _cmd_finalize(args: argparse.Namespace) -> int:
     """Phase 4 — generate REPORT.md from judge scores already on disk.
 
-    Runs the score-integrity gate FIRST: refuses to produce a report on
-    stamped/recycled scores unless explicitly overridden.
+    Runs the score-integrity gate FIRST: refuses to produce a report when an
+    answer has no score, or on stamped/recycled scores unless explicitly overridden.
     """
     if not args.run_dir.exists():
         print(f"[evaluation] run-dir does not exist: {args.run_dir}", file=sys.stderr)
@@ -367,7 +390,7 @@ def _cmd_finalize(args: argparse.Namespace) -> int:
         print(
             "[evaluation] ⚠️  WARNING: --skip-integrity set — the score-integrity "
             "gate is DISABLED. Scores will NOT be verified against candidate "
-            "outputs for stamping or empty-output crediting.",
+            "outputs for skipped answers, stamping or points for empty answers.",
             file=sys.stderr,
         )
     elif scores_path.exists() and not batch_path.exists():
@@ -387,20 +410,29 @@ def _cmd_finalize(args: argparse.Namespace) -> int:
         )
         return 3
     if not args.skip_integrity and batch_path.exists() and scores_path.exists():
-        batch_items = json.loads(batch_path.read_text()).get("items", [])
-        scores = json.loads(scores_path.read_text())
+        try:
+            batch_items, scores = load_judged_run(args.run_dir)
+        except ValueError as e:
+            print(f"[evaluation] ERROR: cannot verify score integrity: {e}", file=sys.stderr)
+            return 3
         report = check_score_integrity(
             batch_items, scores, zero_variance_fail_frac=args.stamp_fail_frac
         )
         print(report.summary(), file=sys.stderr)
-        if not report.passed and not args.allow_stamped_scores:
+        # A human can confirm that equal scores are genuine, but not supply a
+        # score that the judge never gave.
+        overridden = args.allow_stamped_scores and report.complete
+        if not report.passed and not overridden:
             print(file=sys.stderr)
             print("🛑 SCORE-INTEGRITY GATE FAILED — refusing to finalize.", file=sys.stderr)
             print(f"   {report.note}", file=sys.stderr)
-            print(
-                f"   {len(report.suspicious_cells)} suspicious cell(s). Examples:",
-                file=sys.stderr,
-            )
+            if not report.complete:
+                return 3
+            if report.suspicious_cells:
+                print(
+                    f"   {len(report.suspicious_cells)} suspicious cell(s). Examples:",
+                    file=sys.stderr,
+                )
             for c in report.suspicious_cells[:5]:
                 print(
                     f"     - {c.candidate} :: {c.task_id} :: {c.scenario_id} "
@@ -413,7 +445,7 @@ def _cmd_finalize(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 3
-        if not report.passed and args.allow_stamped_scores:
+        if not report.passed:
             print(
                 "[evaluation] ⚠️  integrity gate OVERRIDDEN via --allow-stamped-scores",
                 file=sys.stderr,

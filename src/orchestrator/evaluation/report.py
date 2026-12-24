@@ -21,9 +21,11 @@ v2 additions:
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
-from .batch import _load_runs_from_dir
+from .batch import _load_runs_from_dir, has_gold_answers
+from .integrity import as_text, gold_score
 from .scoring import (
     aggregate_per_task_candidate,
     degradation_callout,
@@ -111,7 +113,8 @@ def _aggregate_notes(notes: list[str], max_chars: int = 140) -> str:
     so the table stays readable. Pipe and newline characters are stripped so
     they don't break the markdown table.
     """
-    joined = "; ".join(n.strip() for n in notes if n.strip())
+    texts = [as_text(n).strip() for n in notes]
+    joined = "; ".join(text for text in texts if text)
     joined = joined.replace("|", "/").replace("\n", " ")
     if len(joined) > max_chars:
         joined = joined[: max_chars - 1] + "…"
@@ -140,6 +143,13 @@ def generate_report(
     """
     manifest = json.loads((run_dir / "manifest.json").read_text())
     judge_scores = _load_judge_scores(run_dir)
+    if any(gold_score(js) is not None for js in judge_scores) and not has_gold_answers(run_dir):
+        print(
+            f"[evaluation] WARN: {run_dir} holds no gold answers, so the gold scores in "
+            "judge-scores.json are ignored (no % of judge).",
+            file=sys.stderr,
+        )
+        judge_scores = [{**js, "baseline_scores": None} for js in judge_scores]
     runs = _load_runs_from_dir(run_dir)
 
     aggregated = aggregate_per_task_candidate(
@@ -161,8 +171,7 @@ def generate_report(
             judge_model = jm
     if not judge_model:
         judge_model = "interactive-judge-session"
-        import sys as _sys
-        _sys.stderr.write(
+        sys.stderr.write(
             "[evaluation] WARN: judge_model not found in judge-batch.json or "
             "manifest.json; defaulting to "
             f"{judge_model!r}. Verify the report's judge attribution.\n"

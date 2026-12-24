@@ -22,6 +22,8 @@ import os
 import sys
 from pathlib import Path
 
+from orchestrator.evaluation.integrity import usable_score
+
 from . import loop_a_mistakes as A
 from . import loop_b_models as B
 from . import loop_c_research as C
@@ -54,15 +56,15 @@ def _load_audit_scores(path: Path) -> dict[str, float]:
         if not isinstance(s, dict) or s.get("sample_id") is None:
             continue
         q = s.get("mean_quality_score")
-        if q is None:
-            continue
-        try:
-            scores[str(s["sample_id"])] = float(q)
-        except (TypeError, ValueError):
+        if q is None or s.get("judge_error"):
+            continue  # the judge failed, not the model
+        score = usable_score(q)
+        if score is None:
             raise StateFileError(
-                path, f"entry {i} has a non-numeric mean_quality_score ({q!r})",
+                path, f"entry {i} has a mean_quality_score that is not a number from 0 to 100 ({q!r})",
                 _AUDIT_SCORES_FIX,
-            ) from None
+            )
+        scores[str(s["sample_id"])] = score
     return scores
 
 
@@ -102,10 +104,11 @@ def _cmd_radar_plan(args) -> int:
 
 def _cmd_gate_check(args) -> int:
     try:
-        require_integrity(Path(args.run_dir))
+        report = require_integrity(Path(args.run_dir))
     except IntegrityGateError as e:
         print(f"[gate] FAIL: {e}", file=sys.stderr)
         return 3
+    print(report.summary(), file=sys.stderr)
     print("[gate] PASS — data is safe for a self-improving loop to act on.")
     return 0
 

@@ -14,7 +14,8 @@ Two-phase, interactive-judge protocol (same shape as the bake-off):
     - Read `judge-scores.json` produced by the judge.
     - Compute current quality % per slot.
     - Compare to `quality_pct_of_judge` baseline in routing.json.
-    - Classify into ok / warn / rebake per the per-app thresholds.
+    - Classify into ok / warn / rebake per the per-app thresholds. A slot with
+      a skipped sample is not ok: it counts as unverified.
 
 Quality scores from the audit are NOT identical to the bake-off's
 "quality_pct_of_baseline" — that one was per (task, scenario) and computed
@@ -32,11 +33,12 @@ from __future__ import annotations
 import json
 import math
 import statistics
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from orchestrator.evaluation.integrity import answer_score
 from orchestrator.telemetry import db as tdb
 
 from .config import AuditConfig
@@ -55,8 +57,11 @@ class SlotQuality:
     drift_pct: float | None
     """current - baseline. Negative means quality dropped."""
     alert: str
-    """One of: 'ok', 'warn', 'rebake', 'unknown' (no baseline), 'no_samples'."""
+    """One of: 'ok', 'warn', 'rebake', 'unscored' (the judge skipped a sample),
+    'unknown' (no baseline), 'no_samples'."""
     notes: list[str] = field(default_factory=list)
+    unscored_ids: list[str] = field(default_factory=list)
+    """Samples in the batch without exactly one usable score. `n_samples` leaves them out."""
 
 
 @dataclass
@@ -113,15 +118,27 @@ class QualityReport:
     def missing_baseline(self) -> list[str]:
         """Slots that were sampled but have no baseline to compare against.
 
-        A slot with `alert == 'unknown'` is baked + in scope but routing.json
-        carries no `quality_pct_of_judge` for it — drift CANNOT be assessed.
+        Such a slot is baked + in scope but routing.json carries no
+        `quality_pct_of_judge` for it — drift CANNOT be assessed.
         Same verdict class as `insufficient_samples`: unverified, not healthy.
         The CLI folds these into the non-zero "couldn't verify" exit."""
-        return [s.slot for s in self.slots if s.alert == "unknown"]
+        return [
+            s.slot for s in self.slots
+            if s.baseline_pct_of_judge is None and (s.n_samples or s.unscored_ids)
+        ]
+
+    def not_fully_scored(self) -> list[str]:
+        """Slots where the judge skipped some or all of the samples.
+
+        The mean of the other samples is no verdict, good or bad: a skipped one can
+        turn it around. Same verdict class as the two above."""
+        return [s.slot for s in self.slots if s.alert == "unscored"]
 
     def unverified(self) -> list[str]:
-        """Union of `insufficient_samples()` + `missing_baseline()`."""
-        return self.insufficient_samples() + self.missing_baseline()
+        """Union of `insufficient_samples()` + `missing_baseline()` + `not_fully_scored()`."""
+        return list(dict.fromkeys(
+            self.insufficient_samples() + self.missing_baseline() + self.not_fully_scored()
+        ))
 
 
 # --- Judge batch shape (mirrors evaluation/batch.py vocabulary) ------------
@@ -258,11 +275,12 @@ def _load_judge_scores(out_dir: Path) -> list[dict]:
             f"have the judge read judge-batch.json from the same directory and write "
             f"scores to this path before running finalize."
         )
-    data = json.loads(p.read_text())
+    try:
+        data = json.loads(p.read_text())
+    except ValueError as e:
+        raise ValueError(f"{p} is not valid JSON ({e}).") from e
     if not isinstance(data, list):
-        raise ValueError(
-            f"judge-scores.json must be a JSON array; got {type(data).__name__}."
-        )
+        raise ValueError(f"{p} must be a JSON array; got {type(data).__name__}.")
     return data
 
 
@@ -288,20 +306,24 @@ def _classify_alert(
     warn_threshold: float,
     rebake_threshold: float,
     n_samples: int,
+    n_unscored: int = 0,
 ) -> str:
-    """Bucket a slot into ok/warn/rebake/unknown/no_samples.
+    """Bucket a slot into ok/warn/rebake/unscored/unknown/no_samples.
 
     Rule precedence:
-      1. n_samples == 0           → 'no_samples'
-      2. baseline absent          → 'unknown'
-      3. current < rebake         → 'rebake' (deepest concern wins)
-      4. current < warn           → 'warn'
-      5. otherwise                → 'ok'
+      1. some samples unscored    → 'unscored' (no verdict before every score is in)
+      2. n_samples == 0           → 'no_samples'
+      3. baseline absent          → 'unknown'
+      4. current < rebake         → 'rebake' (deepest concern wins)
+      5. current < warn           → 'warn'
+      6. otherwise                → 'ok'
 
     `current` is `baseline + drift` clamped to [0, 200]. Using `current`
     rather than `drift` directly keeps the thresholds in absolute
     "% of frontier" terms, not deltas.
     """
+    if n_unscored:
+        return "unscored"
     if n_samples == 0:
         return "no_samples"
     if current_pct_of_judge is None:
@@ -344,7 +366,10 @@ def finalize_quality(
         routing_path = (config_anchor / routing_path).resolve()
     baselines = _load_baseline_pct_of_judge(routing_path)
 
-    scores = _load_judge_scores(out_dir)
+    scores = [
+        s for s in _load_judge_scores(out_dir)
+        if isinstance(s, dict) and isinstance(s.get("sample_id"), str)
+    ]
     # Map sample_id → slot via the batch file so finalize doesn't have to
     # re-query the DB. The batch is small (≤ max_samples_per_slot * n_slots).
     batch_path = out_dir / "judge-batch.json"
@@ -358,19 +383,27 @@ def finalize_quality(
 
     qualities_by_slot: dict[str, list[float]] = defaultdict(list)
     notes_by_slot: dict[str, list[str]] = defaultdict(list)
+    n_scores = Counter(s["sample_id"] for s in scores)
+    scored_ids: set[str] = set()
     for s in scores:
-        sid = s.get("sample_id")
-        if sid is None:
-            continue
+        sid = s["sample_id"]
         slot = slot_by_sample.get(sid)
         if slot is None:
             # Score for a sample not in our batch — stale judge file vs out_dir.
             # Skip rather than crash; the report counts what we matched.
             continue
-        qualities_by_slot[slot].append(float(s.get("mean_quality_score", 0.0)))
+        quality = answer_score(s)
+        if quality is None or n_scores[sid] > 1:
+            continue  # no score of its own — not a 0, but counted as unscored below
+        scored_ids.add(sid)
+        qualities_by_slot[slot].append(quality)
         n = s.get("notes")
         if n:
             notes_by_slot[slot].append(str(n))
+    unscored_by_slot: dict[str, list[str]] = defaultdict(list)
+    for sid, slot in slot_by_sample.items():
+        if sid not in scored_ids:
+            unscored_by_slot[slot].append(sid)
 
     slot_qualities: list[SlotQuality] = []
     for slot in cfg.slots_in_scope:
@@ -391,8 +424,10 @@ def finalize_quality(
                         warn_threshold=cfg.warn_threshold_pct,
                         rebake_threshold=cfg.rebake_threshold_pct,
                         n_samples=0,
+                        n_unscored=len(unscored_by_slot[slot]),
                     ),
                     notes=[],
+                    unscored_ids=unscored_by_slot[slot],
                 )
             )
             continue
@@ -413,6 +448,7 @@ def finalize_quality(
             warn_threshold=cfg.warn_threshold_pct,
             rebake_threshold=cfg.rebake_threshold_pct,
             n_samples=n,
+            n_unscored=len(unscored_by_slot[slot]),
         )
         slot_qualities.append(
             SlotQuality(
@@ -423,6 +459,7 @@ def finalize_quality(
                 drift_pct=drift,
                 alert=alert,
                 notes=notes_by_slot.get(slot, []),
+                unscored_ids=unscored_by_slot[slot],
             )
         )
 

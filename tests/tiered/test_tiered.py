@@ -394,6 +394,7 @@ def _write_synthetic_run_dirs(tmp_path: Path) -> tuple[Path, Path]:
                 "task_id":      "task_a",
                 "scenario_id":  scn_id,
                 "candidate":    "ollama/test:7b",
+                "candidate_output": f"answer {item_id}",
                 "sample_count": 1,
             })
             oss_scores.append({
@@ -403,19 +404,41 @@ def _write_synthetic_run_dirs(tmp_path: Path) -> tuple[Path, Path]:
     (oss_dir / "judge-batch.json").write_text(json.dumps({"items": items}))
     (oss_dir / "judge-scores.json").write_text(json.dumps(oss_scores))
 
-    # --- Frontier run dir (judge-scores.json only) ---
-    frontier_dir = tmp_path / "run-frontier"
-    frontier_dir.mkdir()
-    frontier_scores = []
+    # --- Frontier run dir (same two files) ---
+    frontier_dir = _write_run_dir(
+        tmp_path / "run-frontier", "anthropic/claude-sonnet-4-6", per_scn
+    )
+    return oss_dir, frontier_dir
+
+
+def _write_run_dir(run_dir: Path, model: str, per_scn: dict[str, list[float]]) -> Path:
+    """One judged run folder: `{scenario: [a score for each answer]}` for one model."""
+    run_dir.mkdir(parents=True)
+    items, scores = [], []
     for scn_id, vals in per_scn.items():
         for i, v in enumerate(vals):
-            frontier_scores.append({
-                "item_id": f"anthropic/claude-sonnet-4-6::task_a::{scn_id}::sample-{i}",
-                "candidate_scores": {"mean_quality_score": v},
+            item_id = f"{model}::task_a::{scn_id}::sample-{i}"
+            items.append({
+                "item_id": item_id, "task_id": "task_a", "scenario_id": scn_id,
+                "candidate": model, "candidate_output": f"answer {scn_id}-{i}",
+                "sample_count": 1,
             })
-    (frontier_dir / "judge-scores.json").write_text(json.dumps(frontier_scores))
+            scores.append({"item_id": item_id, "candidate_scores": {"mean_quality_score": v}})
+    (run_dir / "judge-batch.json").write_text(json.dumps({"items": items}))
+    (run_dir / "judge-scores.json").write_text(json.dumps(scores))
+    return run_dir
 
-    return oss_dir, frontier_dir
+
+def test_score_that_fits_no_scenario_is_left_out(tmp_path):
+    """Such files get this far only with --skip-integrity."""
+    run_dir = _write_run_dir(tmp_path / "oss", "ollama/m", {"s1": [90.0], "s2": [80.0]})
+    batch = json.loads((run_dir / "judge-batch.json").read_text())
+    scores = json.loads((run_dir / "judge-scores.json").read_text())
+    del batch["items"][0]["scenario_id"]
+    scores.append({**scores[1], "item_id": "ollama/m::task_a::s3::sample-0"})  # not in the batch
+    (run_dir / "judge-batch.json").write_text(json.dumps(batch))
+    (run_dir / "judge-scores.json").write_text(json.dumps(scores))
+    assert dry_run.load_cells(run_dir) == {("task_a", "s2", "ollama/m"): [80.0]}
 
 
 class TestQualityMedianIsPooledMedian:
@@ -558,12 +581,21 @@ class TestSavingsMatchRoutingTable:
         })
         assert load_oss_quality(oss_dir)[("task", "s1", "oss")]["model"] == "ollama/best:8b"
 
-    def test_a_score_shared_by_identical_answers_counts_once_per_answer(self, tmp_path):
+    @pytest.mark.parametrize(
+        "model,load,tier",
+        [
+            ("ollama/a:8b", load_oss_quality, "oss"),
+            ("anthropic/claude-haiku-4-5", load_frontier_quality, "low_frontier"),
+        ],
+    )
+    def test_a_score_shared_by_identical_answers_counts_once_per_answer(
+        self, tmp_path, model, load, tier
+    ):
         # Three identical answers were judged once (90); a fourth scored 100.
         def item(n, count):
             return {
-                "item_id": f"ollama/a:8b::task::s1::sample-{n}", "task_id": "task",
-                "scenario_id": "s1", "candidate": "ollama/a:8b", "sample_count": count,
+                "item_id": f"{model}::task::s1::sample-{n}", "task_id": "task",
+                "scenario_id": "s1", "candidate": model, "sample_count": count,
             }
         items = [item(0, 3), item(3, 1)]
         (tmp_path / "judge-batch.json").write_text(json.dumps({"items": items}))
@@ -571,8 +603,21 @@ class TestSavingsMatchRoutingTable:
             {"item_id": it["item_id"], "candidate_scores": {"mean_quality_score": q}}
             for it, q in zip(items, (90.0, 100.0))
         ]))
-        cell = load_oss_quality(tmp_path)[("task", "s1", "oss")]
+        cell = load(tmp_path)[("task", "s1", tier)]
         assert (cell["median"], cell["n"]) == (90.0, 4)
+
+    def test_without_the_batch_the_id_says_how_many(self, tmp_path):
+        """Regression: the second folder ignored it, so 4 x 90 and 1 x 100 made a
+        median of 95."""
+        cell_id = "anthropic/claude-haiku-4-5::task::s1"
+        (tmp_path / "judge-scores.json").write_text(json.dumps([
+            {"item_id": f"{cell_id}::group-of-4-s0", "candidate_scores": {"mean_quality_score": 90.0}},
+            {"item_id": f"{cell_id}::sample-4", "candidate_scores": {"mean_quality_score": 100.0}},
+        ]))
+        cell = load_frontier_quality(tmp_path)[("task", "s1", "low_frontier")]
+        assert (cell["median"], cell["n"]) == (90.0, 5)
+        row = load_frontier_per_task(tmp_path)["task"]["low_frontier"]
+        assert (row["quality_median"], row["quality_worst_scenario"]) == (90.0, 90.0)
 
 
 class TestPrices:
@@ -639,7 +684,7 @@ class TestReadmeExample:
         ])
         printed = _mode_rows(capsys.readouterr().out)
         readme = _mode_rows((repo_root / "README.md").read_text(encoding="utf-8"))
-        assert set(readme) == set(printed) == {"Tiered", "Frontier-only", "OSS-only"}
+        assert set(readme) == set(printed)
         for mode, cells in readme.items():
             # The report has one more column than the README shows (blended avg).
             assert cells == printed[mode][:3] + printed[mode][4:], mode
@@ -650,9 +695,9 @@ def _mode_rows(markdown: str) -> dict[str, list[str]]:
     rows = {}
     for line in markdown.splitlines():
         cells = [c.strip() for c in line.strip().strip("|").split("|")]
-        mode = cells[0].split(" (")[0]
-        if len(cells) >= 5 and mode in ("Tiered", "Frontier-only", "OSS-only"):
-            rows[mode] = cells[1:]
+        if len(cells) >= 5 and cells[0].split(" (")[0] in ("Tiered", "Frontier-only", "OSS-only"):
+            rows[cells[0]] = cells[1:]
+    assert len(rows) == 3, "expected one row per mode"
     return rows
 
 
@@ -715,6 +760,185 @@ class TestCliNoQualityData:
         out = tmp_path / "routing-tiered.json"
         cli_main(["build-table", str(oss_dir), str(frontier_dir), "--out", str(out)])
         assert out.exists()
+
+
+# ---------------------------------------------------------------------------
+# CLI gate — the same score-integrity check as `finalize`, on both folders
+# ---------------------------------------------------------------------------
+
+HONEST = {f"scn-{k}": [96.0, 98.0] for k in range(6)}
+STAMPED = {f"scn-{k}": [97.0, 97.0] for k in range(6)}  # other answers, same score
+
+
+@pytest.mark.parametrize("command", ["dry-run", "build-table"])
+class TestCliScoreIntegrityGate:
+    """Regression: both commands took copied scores and skipped answers at face value."""
+
+    def _dirs(self, tmp_path, *, oss=HONEST, frontier=HONEST) -> dict[str, Path]:
+        return {
+            "oss": _write_run_dir(tmp_path / "run-oss", "ollama/test:7b", oss),
+            "frontier": _write_run_dir(
+                tmp_path / "run-frontier", "anthropic/claude-haiku-4-5", frontier
+            ),
+        }
+
+    def _run(self, command, dirs, tmp_path, *flags) -> tuple[int, bool]:
+        """(exit code, whether the command wrote its result)."""
+        out = tmp_path / "result"
+        try:
+            cli_main([command, str(dirs["oss"]), str(dirs["frontier"]), "--out", str(out), *flags])
+            code = 0
+        except SystemExit as e:
+            code = e.code
+        return code, out.exists()
+
+    def test_honest_scores_pass(self, command, tmp_path):
+        assert self._run(command, self._dirs(tmp_path), tmp_path) == (0, True)
+
+    @pytest.mark.parametrize("folder", ["oss", "frontier"])
+    def test_copied_scores_are_refused(self, command, folder, tmp_path, capsys):
+        dirs = self._dirs(tmp_path, **{folder: STAMPED})
+        assert self._run(command, dirs, tmp_path) == (3, False)
+        err = capsys.readouterr().err
+        assert "STAMPED" in err
+        assert f"run-{folder}" in err
+
+    @pytest.mark.parametrize("folder", ["oss", "frontier"])
+    def test_skipped_answer_is_refused_even_with_the_override(
+        self, command, folder, tmp_path, capsys
+    ):
+        dirs = self._dirs(tmp_path)
+        scores = json.loads((dirs[folder] / "judge-scores.json").read_text())
+        skipped = scores.pop()["item_id"]
+        (dirs[folder] / "judge-scores.json").write_text(json.dumps(scores))
+        assert self._run(command, dirs, tmp_path) == (3, False)
+        assert skipped in capsys.readouterr().err
+        assert self._run(command, dirs, tmp_path, "--allow-stamped-scores") == (3, False)
+
+    @pytest.mark.parametrize("folder", ["oss", "frontier"])
+    def test_scores_without_their_answers_are_refused(self, command, folder, tmp_path, capsys):
+        dirs = self._dirs(tmp_path)
+        (dirs[folder] / "judge-batch.json").unlink()
+        assert self._run(command, dirs, tmp_path) == (3, False)
+        assert f": judge-batch.json missing in {dirs[folder]}" in capsys.readouterr().err
+
+    @pytest.mark.parametrize("folder", ["oss", "frontier"])
+    def test_answers_without_any_scores_are_refused(self, command, folder, tmp_path, capsys):
+        """Regression: one skipped answer stopped the command, all of them did not."""
+        dirs = self._dirs(tmp_path)
+        (dirs[folder] / "judge-scores.json").unlink()
+        assert self._run(command, dirs, tmp_path) == (3, False)
+        assert f": judge-scores.json missing in {dirs[folder]}" in capsys.readouterr().err
+
+    def test_human_can_confirm_equal_scores(self, command, tmp_path, capsys):
+        dirs = self._dirs(tmp_path, frontier=STAMPED)
+        assert self._run(command, dirs, tmp_path, "--allow-stamped-scores") == (0, True)
+        assert "OVERRIDDEN" in capsys.readouterr().err
+
+    def test_skip_integrity_goes_on_with_a_warning(self, command, tmp_path, capsys):
+        dirs = self._dirs(tmp_path)
+        (dirs["frontier"] / "judge-batch.json").unlink()
+        scores = json.loads((dirs["oss"] / "judge-scores.json").read_text())
+        scores[0]["candidate_scores"]["mean_quality_score"] = "n/a"
+        (dirs["oss"] / "judge-scores.json").write_text(json.dumps(scores))
+        assert self._run(command, dirs, tmp_path, "--skip-integrity") == (0, True)
+        assert "WARNING: --skip-integrity" in capsys.readouterr().err
+
+    def test_empty_folder_counts_as_not_evaluated(self, command, tmp_path, capsys):
+        dirs = self._dirs(tmp_path)
+        for name in ("judge-batch.json", "judge-scores.json"):
+            (dirs["frontier"] / name).unlink()
+        assert self._run(command, dirs, tmp_path) == (0, True)
+        assert f"NOTE: {dirs['frontier']} has no judge-batch.json" in capsys.readouterr().err
+
+    @pytest.mark.parametrize("folder", ["oss", "frontier"])
+    def test_run_that_was_never_judged_is_refused(self, command, folder, tmp_path, capsys):
+        """The runner's folder holds answers, so it is more than "not evaluated"."""
+        dirs = self._dirs(tmp_path)
+        for name in ("judge-batch.json", "judge-scores.json"):
+            (dirs[folder] / name).unlink()
+        (dirs[folder] / "manifest.json").write_text("{}")
+        assert self._run(command, dirs, tmp_path) == (3, False)
+        assert "judge-batch.json and judge-scores.json missing" in capsys.readouterr().err
+
+    def test_check_of_each_folder_is_on_screen(self, command, tmp_path, capsys):
+        """With few answers the check can't look for copied scores. Say so."""
+        dirs = self._dirs(tmp_path, frontier={"s1": [90.0, 95.0]})
+        assert self._run(command, dirs, tmp_path) == (0, True)
+        err = capsys.readouterr().err
+        assert f"{dirs['oss']}: [score-integrity] PASS" in err
+        line = next(line for line in err.splitlines() if line.startswith(str(dirs["frontier"])))
+        assert "not checked for copied scores" in line
+
+    def test_one_model_with_copied_scores_is_refused(self, command, tmp_path, capsys):
+        """The second folder usually holds two models. Together they stay below the limit."""
+        dirs = self._dirs(tmp_path)
+        other = _write_run_dir(tmp_path / "other", "anthropic/claude-sonnet-4-6", STAMPED)
+        for name in ("judge-batch.json", "judge-scores.json"):
+            here, more = (json.loads((d / name).read_text()) for d in (dirs["frontier"], other))
+            if name == "judge-batch.json":
+                here["items"] += more["items"]
+            else:
+                here += more
+            (dirs["frontier"] / name).write_text(json.dumps(here))
+        assert self._run(command, dirs, tmp_path) == (3, False)
+        assert "claude-sonnet-4-6" in capsys.readouterr().err
+
+    def test_answers_given_as_json_pass(self, command, tmp_path):
+        """Regression in this gate's first version: a traceback, and no table."""
+        dirs = self._dirs(tmp_path)
+        batch = json.loads((dirs["frontier"] / "judge-batch.json").read_text())
+        for item in batch["items"]:
+            item["candidate_output"] = {"answer": item["candidate_output"]}
+        (dirs["frontier"] / "judge-batch.json").write_text(json.dumps(batch))
+        assert self._run(command, dirs, tmp_path) == (0, True)
+
+    @pytest.mark.parametrize(
+        "folder,model",
+        [
+            ("oss", "openai/some-model"),
+            ("frontier", "openai/some-model"),
+            ("frontier", "ollama/haiku-distill:7b"),  # local, whatever its name says
+        ],
+    )
+    def test_models_that_are_left_out_are_named(self, command, folder, model, tmp_path, capsys):
+        """Regression: any hosted model but Sonnet and Haiku vanished silently."""
+        dirs = self._dirs(tmp_path)
+        assert self._run(command, dirs, tmp_path) == (0, True)
+        assert "left out" not in capsys.readouterr().err
+
+        dirs[folder] = _write_run_dir(tmp_path / "other", model, HONEST)
+        assert self._run(command, dirs, tmp_path) == (0, True)
+        assert f"left out {model} from {dirs[folder]}" in capsys.readouterr().err
+
+    def test_swapped_folders_get_a_hint(self, command, tmp_path, capsys):
+        dirs = self._dirs(tmp_path)
+        swapped = {"oss": dirs["frontier"], "frontier": dirs["oss"]}
+        assert self._run(command, swapped, tmp_path) == (1, False)
+        assert "ollama/ models in the first folder" in capsys.readouterr().err
+
+
+class TestSecondFolderIsReadFromItsBatch:
+    """Regression: model, task and scenario were cut out of the item_id. A folder made
+    by hand with other ids passed the gate, and then its scores vanished, the bad ones too."""
+
+    @pytest.fixture
+    def run_dir(self, tmp_path) -> Path:
+        run_dir = _write_run_dir(
+            tmp_path / "run", "anthropic/claude-haiku-4-5", {"s1": [97.0], "s2": [41.0]}
+        )
+        for name in ("judge-batch.json", "judge-scores.json"):
+            text = (run_dir / name).read_text()
+            (run_dir / name).write_text(text.replace("anthropic/claude-haiku-4-5::task_a::", "q-"))
+        return run_dir
+
+    def test_routing_table_sees_the_bad_scenario(self, run_dir):
+        row = load_frontier_per_task(run_dir)["task_a"]["low_frontier"]
+        assert row["quality_worst_scenario"] == 41.0
+
+    def test_dry_run_sees_the_bad_scenario(self, run_dir):
+        cells = load_frontier_quality(run_dir)
+        assert cells[("task_a", "s2", "low_frontier")]["median"] == 41.0
 
 
 # ---------------------------------------------------------------------------

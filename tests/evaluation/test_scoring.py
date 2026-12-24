@@ -10,6 +10,7 @@ from orchestrator.evaluation.scoring import (
     degradation_callout,
     delegation_tier,
     quality_pct_of_baseline,
+    sample_count,
     speed_score_from_latency,
     winner_per_task,
 )
@@ -339,6 +340,54 @@ def test_aggregate_v1_shape_single_candidate_single_task():
     # No baseline in v1 shape
     assert metrics["mean_baseline_quality"] is None
     assert metrics["quality_pct_of_baseline"] is None
+
+
+def test_aggregate_counts_the_gold_scores_of_flat_entries():
+    """Regression: only nested entries' gold scores counted. In a file with both
+    shapes, `% of judge` then rested on some of the gold answers."""
+    judge = [
+        _judge_item_v2("ollama/qwen3:8b", "tk", "s1", candidate_q=50.0, baseline_q=50.0),
+        {**_judge_item_v1("ollama/qwen3:8b", "tk", "s2", 50.0),
+         "baseline_scores": {"mean_quality_score": 100.0}},
+    ]
+    runs = [_run_item("ollama/qwen3:8b", "tk", scn, 1_500) for scn in ("s1", "s2")]
+    metrics = aggregate_per_task_candidate(judge, runs)[("tk", "ollama/qwen3:8b")]
+    assert metrics["mean_baseline_quality"] == pytest.approx(75.0)
+    assert metrics["quality_pct_of_baseline"] == pytest.approx(66.7, abs=0.1)
+
+
+@pytest.mark.parametrize("no_gold", [None, {}, {"mean_quality_score": None}])
+def test_aggregate_without_gold_answers_ignores_an_empty_gold_field(no_gold):
+    """The gate lets such a run through, so the report must not trip over it."""
+    judge = [{**_judge_item_v2("ollama/qwen3:8b", "tk", "s1", 80.0), "baseline_scores": no_gold}]
+    agg = aggregate_per_task_candidate(judge, [_run_item("ollama/qwen3:8b", "tk", "s1", 1_500)])
+    assert agg[("tk", "ollama/qwen3:8b")]["quality_pct_of_baseline"] is None
+
+
+def test_aggregate_counts_a_gold_score_once_per_answer():
+    """An item for three identical answers counts three times, its gold score too."""
+    judge = [
+        {**_judge_item_v2("m", "tk", "s1", 90.0, 60.0), "item_id": "m::tk::s1::group-of-3-s0"},
+        {**_judge_item_v2("m", "tk", "s2", 90.0, 100.0), "item_id": "m::tk::s2::sample-0"},
+    ]
+    agg = aggregate_per_task_candidate(judge, [_run_item("m", "tk", s, 1_500) for s in ("s1", "s2")])
+    assert agg[("tk", "m")]["median_baseline_quality"] == 60.0
+
+
+@pytest.mark.parametrize("item,count", [
+    ({"item_id": "x", "sample_count": 3}, 3),
+    ({"item_id": "x", "sample_count": 0}, 1),
+    ({"item_id": "m::tk::s1::group-of-4-s0"}, 4),
+    ({"item_id": "m::tk::s1"}, 1),
+])
+def test_sample_count(item, count):
+    assert sample_count(item) == count
+
+
+def test_aggregate_keeps_a_gold_score_of_zero():
+    judge = [_judge_item_v2("m", "tk", s, 90.0, gold) for s, gold in [("s1", 0.0), ("s2", 100.0)]]
+    agg = aggregate_per_task_candidate(judge, [_run_item("m", "tk", s, 1_500) for s in ("s1", "s2")])
+    assert agg[("tk", "m")]["median_baseline_quality"] == 50.0
 
 
 def test_aggregate_v2_shape_with_baseline():

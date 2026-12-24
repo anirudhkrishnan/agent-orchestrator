@@ -27,7 +27,6 @@ Output shape::
 """
 from __future__ import annotations
 
-import json
 import statistics
 from collections import defaultdict
 from pathlib import Path
@@ -36,8 +35,8 @@ from typing import Any
 from .dry_run import (
     COST_WEIGHTS,
     SENTINEL_HUMAN,
-    _model_tier_label,
     best_oss_candidates,
+    load_frontier_cells,
     load_oss_cells,
     pick_tier,
     worst_scenario,
@@ -103,32 +102,11 @@ def load_frontier_per_task(
           }
         }
     """
-    scores_path = frontier_run_dir / "judge-scores.json"
-    if not scores_path.exists():
-        return {}
-    scores = json.loads(scores_path.read_text())
-
-    # (task, scn, label) -> [quality samples]
-    cell: dict[tuple[str, str, str], list[float]] = defaultdict(list)
-    for s in scores:
-        parts = s["item_id"].split("::")
-        if len(parts) < 3:
-            continue
-        model_id, task_id, scenario_id = parts[0], parts[1], parts[2]
-        label = _model_tier_label(model_id)
-        if label not in ("mid_frontier", "low_frontier"):
-            continue
-        cq = s.get("candidate_scores", {}).get("mean_quality_score")
-        if cq is None:
-            cq = s.get("mean_quality_score")
-        if cq is not None:
-            cell[(task_id, scenario_id, label)].append(float(cq))
-
     # Per task, per label: pool of all samples + per-scenario medians
     by_task: dict[str, dict[str, dict[str, Any]]] = defaultdict(
         lambda: defaultdict(lambda: {"scn_medians": [], "pool": []})
     )
-    for (task_id, scn_id, label), vals in cell.items():
+    for (task_id, _scn_id, label), vals in load_frontier_cells(frontier_run_dir).items():
         by_task[task_id][label]["scn_medians"].append(statistics.median(vals))
         by_task[task_id][label]["pool"].extend(vals)
 

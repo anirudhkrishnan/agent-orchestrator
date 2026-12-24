@@ -13,9 +13,11 @@ was skipped. The clearest example is N-sampling: running each cell N times is wo
 scoring step can recycle one score across all N samples. So the **score-integrity gate**
 (`evaluation/integrity.py`) asserts the invariant directly — if genuinely distinct candidate
 outputs systematically receive identical scores (the "stamped scores" signature), `finalize`
-fails. The same gate fails an empty/blank output that was scored as real quality (the
-reasoning-model failure mode, where a model emits only hidden tokens). A shortcut in scoring
-becomes un-shippable, not merely discouraged.
+fails. It checks each model on its own too, because a stamped model can hide next to an honestly
+judged one. The same gate fails a run where the judge skipped an answer, because its model looks
+better than it is once a bad answer is left out. And it fails an empty/blank output that was scored
+as real quality (the reasoning-model failure mode, where a model emits only hidden tokens). A
+shortcut in scoring becomes un-shippable, not merely discouraged.
 
 ## 2. Validate content, not shape
 
@@ -29,21 +31,21 @@ is visible rather than averaged into looking fine.
 
 The audit doesn't just render a report a human might skim; its `finalize` step returns an
 **honest exit code**: non-zero on quality below the re-bake line, on incomplete scope, *or* on
-"couldn't actually verify (no samples)", so automation can't read a silent pass. (Of all the
-alarms, only incomplete scope makes the `run` step before it fail; `run` counts the others on
-screen and puts the details in the report.) And the **completeness gate** refuses to publish a
-verdict while any in-scope task is unmeasured — no "100% on the subset we happened to measure."
+"couldn't actually verify" (no samples, no baseline or a missing score), so automation can't read a
+silent pass. (Of all the alarms, only incomplete scope makes the `run` step before it fail; `run`
+counts the others on screen and puts the details in the report.) And the **completeness gate**
+refuses to publish a verdict while any in-scope task is unmeasured — no "100% on the subset we
+happened to measure."
 
 ## 4. Fail closed
 
-An absent file, an unmeasured task, a degenerate baseline — none of these is ever treated as a
-pass, and an unpriced model is never counted as a saving. (One gap: neither `finalize` nor
-`gate-check` notices an answer that the judge skipped.) The self-improving loops follow the same
-rule: they only write proposals, and no change derived from eval data should be *committed* before
-that data has cleared the integrity gate. The check is in `improve/guard.py` (`require_integrity` /
-`@gated`, or `gate-check` on the command line), and it raises rather than silently succeeding when
-the data it needs is absent. Self-improvement without verification is just *scaled*
-self-deception.
+An absent file, a missing score, an unmeasured task, a degenerate baseline — none of these is ever
+treated as a pass, and an unpriced model is never counted as a saving. The self-improving loops
+follow the same rule: they only write proposals, and no change derived from eval data should be
+*committed* before that data has cleared the integrity gate. The check is in `improve/guard.py`
+(`require_integrity` / `@gated`, or `gate-check` on the command line), and it raises rather than
+silently succeeding when the data it needs is absent. Self-improvement without verification is just
+*scaled* self-deception.
 
 ## 5. Audit the seams, not just the modules
 

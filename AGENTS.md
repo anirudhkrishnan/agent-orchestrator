@@ -74,8 +74,11 @@ orchestrator-eval run --tasks <tasks.yaml> \
   --out-dir data/evaluation/runs --samples-per-cell 5
 ```
 The eval runner is Ollama-only (`ollama/` ids; any other prefix raises an error); frontier-tier
-candidates are evaluated via a separate frontier run directory consumed by `orchestrator-tiered`
-(matching how `examples/example-run-frontier` works).
+candidates are evaluated via a separate frontier run directory consumed by `orchestrator-tiered`.
+It holds the same two files as in `examples/example-run-frontier`: `judge-batch.json` (each answer in
+an item of its own with `item_id`, `candidate`, `task_id`, `scenario_id` and `candidate_output`, plus
+`quality_dimensions`, `task_description` and `scenario_input` for the bundled judge) and
+`judge-scores.json`.
 N=5 is the default for a reason (variance; see README "Why N=5"). Don't drop below it for a
 real decision.
 
@@ -85,8 +88,10 @@ The judge is a strong model kept OUT of the candidate pool. The protocol:
 2. The judge writes **gold-standard answers** for each scenario *before* seeing candidate
    outputs (anti-anchoring).
 3. `orchestrator-eval prepare-batch <run-dir> --judge <judge-id>` — bundles candidates + baselines.
+   It stops while a gold answer is still empty.
 4. The judge scores **every candidate output individually** on each quality dimension (0–100),
-   and scores the gold baseline too.
+   and scores the gold baseline too, on its own merits: don't repeat the candidate's score. Every
+   item needs its own entry with the `item_id` copied unchanged: `finalize` stops if one is missing.
 
 You can BE the judge directly (read `judge-batch.json`, write `judge-scores.json` in the shape
 that its `instructions_for_judge` field gives), or invoke the bundled reference adapter against
@@ -98,8 +103,10 @@ OPENAI_BASE_URL=... OPENAI_API_KEY=... python -m orchestrator.judge_adapter <run
 > **HARD RULE — never stamp scores.** Score each sample on its own merits. Distinct outputs
 > that genuinely differ must get different scores. Do NOT copy one score across a cell's
 > samples, and never reuse a prior run's scores. An empty/blank candidate output scores **0**,
-> never a real number. The `finalize` step runs a gate that detects stamping + empty-scored
-> outputs and will refuse the run — don't try to defeat it; it's protecting the human.
+> never a real number. If you can't score an answer, leave its score out and tell your human which
+> `item_id` it is; never fill in a number to get past the gate. The `finalize` step runs a gate that
+> detects skipped answers, stamping + empty-scored outputs and will refuse the run — don't try to
+> defeat it; it's protecting the human.
 
 ### Step 5 — Finalize + route
 ```bash
@@ -113,6 +120,9 @@ per-workflow savings:
 orchestrator-tiered build-table <run-dir-oss> <run-dir-frontier> --out data/routing-tiered.json
 orchestrator-tiered dry-run <run-dir-oss> <run-dir-frontier> --workflow <name>   # 3-mode savings
 ```
+Both commands run the integrity gate on both directories first, and exit 3 if one fails it. A
+directory with neither answers nor scores counts as not evaluated.
+
 `dry-run` knows only the two example workflows. For your human's app, first put its calls, call
 sizes and prices into `EXAMPLE_WORKFLOWS`, `TOKENS_PER_TASK` and `TIER_PRICES_USD_PER_1M` in
 `tiered/dry_run.py`. If you change the prices, change `pricing` in the audit config too, and expect
@@ -134,10 +144,10 @@ orchestrator-audit finalize --app <name> --config <audit.yaml>
 ```
 `run` samples live calls, you (or another judge) score them, and `finalize` returns a **non-zero
 exit code** on quality below the re-bake line, incomplete scope, failed routing checks (no calls,
-wrong model, too many errors or fallbacks), or "couldn't verify (no samples)." A task set to
-`queue-for-human` usually fails these checks: take it out of `slots_in_scope` if you want a verdict
-for the rest. Quality below the warn line only adds a WARN. Treat non-zero as a real signal —
-investigate; don't suppress.
+wrong model, too many errors or fallbacks), or "couldn't verify" (no samples, no baseline or a
+missing score). A task set to `queue-for-human` usually fails these checks: take it out of
+`slots_in_scope` if you want a verdict for the rest. Quality below the warn line only adds a WARN.
+Treat non-zero as a real signal — investigate; don't suppress.
 
 ### Step 7 — Self-improve (optional; proposals only)
 State lives under `./data` by default; override with `--data-dir` or `ORCHESTRATOR_DATA_DIR`.
@@ -168,7 +178,7 @@ State lives under `./data` by default; override with `--data-dir` or `ORCHESTRAT
 ## 6. Hard rules, consolidated (do not break these)
 
 1. **Scenario realism** — real inputs only, cite provenance.
-2. **Never stamp scores** — judge each sample individually; empty output = 0.
+2. **Never stamp scores** — judge each sample individually and skip none; empty output = 0.
 3. **Completeness** — no verdict with unbaked in-scope slots.
 4. **The integrity guard** — no self-improving change commits on un-gated data; fail closed.
 5. **Human-confirm routing changes** on high-stakes slots.

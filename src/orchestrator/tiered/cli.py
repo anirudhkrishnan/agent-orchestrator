@@ -14,6 +14,10 @@ Commands::
         [--out <path>]
 
 All paths are relative or absolute — no hardcoded locations.
+
+Both commands first run the score-integrity gate that ``finalize`` uses on each
+folder, and exit 3 if it fails. So each folder needs the answers
+(judge-batch.json) next to their scores (judge-scores.json).
 """
 from __future__ import annotations
 
@@ -22,9 +26,14 @@ import json
 import sys
 from pathlib import Path
 
+from orchestrator.improve.guard import IntegrityGateError, require_integrity
+
 from .dry_run import (
     EXAMPLE_WORKFLOWS,
+    FRONTIER_TIERS,
+    _model_tier_label,
     analyze_workflow,
+    load_cells,
     load_frontier_quality,
     load_oss_quality,
     render_dry_run_report,
@@ -39,20 +48,70 @@ def _fail_no_quality_data(oss_dir: Path, frontier_dir: Path) -> None:
     """Exit 1 with a diagnostic instead of reporting confidently on no data."""
     print(
         f"Error: no quality data found in {oss_dir}, {frontier_dir} — "
-        "expected judge-scores.json (+ judge-batch.json for OSS runs)",
+        "expected judge-batch.json + judge-scores.json, for local ollama/ models in the "
+        "first folder and for Claude Sonnet or Haiku in the second",
         file=sys.stderr,
     )
     sys.exit(1)
 
 
-def _cmd_dry_run(args: argparse.Namespace) -> None:
+def _check_scores(run_dir: Path, args: argparse.Namespace) -> None:
+    """Exit 3 unless every answer in the folder has a score of its own."""
+    # manifest.json: the runner collected answers here, so somebody has to judge them.
+    files = ("manifest.json", "judge-batch.json", "judge-scores.json")
+    if not any((run_dir / name).exists() for name in files):
+        print(
+            f"NOTE: {run_dir} has no judge-batch.json and no judge-scores.json — "
+            "its models count as not evaluated.",
+            file=sys.stderr,
+        )
+    elif args.skip_integrity:
+        print(
+            f"WARNING: --skip-integrity set — the scores in {run_dir} are NOT checked "
+            "for skipped answers, copied scores or points for empty answers.",
+            file=sys.stderr,
+        )
+    else:
+        try:
+            report = require_integrity(run_dir, allow_override=args.allow_stamped_scores)
+        except IntegrityGateError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            sys.exit(3)
+        print(f"{run_dir}: {report.summary()}", file=sys.stderr)
+
+
+def _name_left_out(run_dir: Path, tiers: tuple[str, ...], kept: str) -> None:
+    """Say which scored models this step does not use, instead of dropping them silently."""
+    models = {model for _task, _scenario, model in load_cells(run_dir)}
+    left_out = sorted(m for m in models if _model_tier_label(m) not in tiers)
+    if left_out:
+        print(
+            f"NOTE: left out {', '.join(left_out)} from {run_dir} — "
+            f"this folder counts for {kept} only.",
+            file=sys.stderr,
+        )
+
+
+def _checked_run_dirs(args: argparse.Namespace) -> tuple[Path, Path]:
+    """The two run folders, once their scores can be trusted."""
     oss_dir      = Path(args.run_dir_oss)
     frontier_dir = Path(args.run_dir_frontier)
 
     # A missing/typo'd run dir or empty loaders would otherwise produce a
-    # confident exit-0 report ("worst slot 100.0%", n=0) — fail loudly instead.
+    # confident exit-0 result ("worst slot 100.0%", n=0) — fail loudly instead.
     if not oss_dir.is_dir() or not frontier_dir.is_dir():
         _fail_no_quality_data(oss_dir, frontier_dir)
+
+    _check_scores(oss_dir, args)
+    _check_scores(frontier_dir, args)
+
+    _name_left_out(oss_dir, ("oss",), "local ollama/ models")
+    _name_left_out(frontier_dir, FRONTIER_TIERS, "Claude Sonnet and Haiku")
+    return oss_dir, frontier_dir
+
+
+def _cmd_dry_run(args: argparse.Namespace) -> None:
+    oss_dir, frontier_dir = _checked_run_dirs(args)
 
     print("Loading quality data…", file=sys.stderr)
     frontier_q = load_frontier_quality(frontier_dir)
@@ -116,16 +175,12 @@ def _cmd_dry_run(args: argparse.Namespace) -> None:
 
 
 def _cmd_build_table(args: argparse.Namespace) -> None:
-    oss_dir      = Path(args.run_dir_oss)
-    frontier_dir = Path(args.run_dir_frontier)
-    threshold    = float(args.threshold)
-
-    # Same guard as dry-run: never write a confidently-empty routing table.
-    if not oss_dir.is_dir() or not frontier_dir.is_dir():
-        _fail_no_quality_data(oss_dir, frontier_dir)
+    oss_dir, frontier_dir = _checked_run_dirs(args)
+    threshold = float(args.threshold)
 
     print("Building routing table…", file=sys.stderr)
     table = build_routing_table(oss_dir, frontier_dir, threshold=threshold)
+    # Same guard as dry-run: never write a confidently-empty routing table.
     if not table["slots"]:
         _fail_no_quality_data(oss_dir, frontier_dir)
 
@@ -150,9 +205,28 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
+    # The same two ways past the score-integrity gate as `finalize`.
+    gate = argparse.ArgumentParser(add_help=False)
+    gate.add_argument(
+        "--allow-stamped-scores",
+        action="store_true",
+        help=(
+            "Go on although different answers systematically got identical scores. "
+            "Only set this if you have confirmed that the scores are genuine. "
+            "It also lets an empty answer keep its points. "
+            "It does not cover an answer without a score."
+        ),
+    )
+    gate.add_argument(
+        "--skip-integrity",
+        action="store_true",
+        help="Skip the score-integrity gate entirely (loud warning, not recommended).",
+    )
+
     # --- dry-run ---
     dr = sub.add_parser(
         "dry-run",
+        parents=[gate],
         help="3-mode cost/quality comparison for one or all example workflows.",
     )
     dr.add_argument(
@@ -163,7 +237,7 @@ def build_parser() -> argparse.ArgumentParser:
     dr.add_argument(
         "run_dir_frontier",
         metavar="<run-dir-frontier>",
-        help="Path to a frontier bake-off run directory (contains judge-scores.json).",
+        help="Path to a frontier run directory (contains judge-batch.json + judge-scores.json).",
     )
     dr.add_argument(
         "--workflow",
@@ -192,6 +266,7 @@ def build_parser() -> argparse.ArgumentParser:
     # --- build-table ---
     bt = sub.add_parser(
         "build-table",
+        parents=[gate],
         help="Generate routing-tiered.json from OSS + frontier bake-off run dirs.",
     )
     bt.add_argument(

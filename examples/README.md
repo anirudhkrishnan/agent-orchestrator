@@ -12,6 +12,7 @@ examples/
     judge-batch.json   # JudgeBatch shape — 6 tasks × 3 scenarios × 5 samples (N=5)
     judge-scores.json  # Synthetic judge scores for ollama/qwen3:8b
   example-run-frontier/
+    judge-batch.json   # The same tasks and samples for two hosted models
     judge-scores.json  # Synthetic scores for claude-sonnet-4-6 + claude-haiku-4-5
 ```
 
@@ -38,6 +39,7 @@ PYTHONPATH=src python -m orchestrator.tiered build-table \
 1. Run your own OSS bake-off with `python -m orchestrator.evaluation run ...`
 2. Run `python -m orchestrator.evaluation prepare-batch <run-dir>` → `judge-batch.json`, then
    have the judge score it → `judge-scores.json`
-3. Collect the frontier models' answers in a second run directory of the same shape and have
-   them scored too (the bundled runner only calls Ollama models)
+3. Collect the frontier models' answers in a second run directory of the same shape
+   (`judge-batch.json`) and have them scored too → `judge-scores.json` (the bundled runner only
+   calls Ollama models)
 4. Point the CLI at your run directories instead of `examples/`

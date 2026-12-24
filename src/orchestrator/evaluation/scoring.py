@@ -27,6 +27,8 @@ import statistics
 import sys
 from collections import defaultdict
 
+from .integrity import gold_score
+
 
 # --- Delegation tiers ------------------------------------------------------
 #
@@ -255,9 +257,8 @@ def aggregate_per_task_candidate(
     """Group scores by (task_id, candidate) and compute means + p50 latency.
 
     Accepts judge scores in either v1 shape (flat `scores`/`mean_quality_score`)
-    or v2 shape (`candidate_scores` / `baseline_scores` nested objects). The v2
-    shape carries enough information to compute `quality_pct_of_baseline`
-    inline; the v1 shape produces None for that field.
+    or v2 shape (`candidate_scores` / `baseline_scores` nested objects).
+    `quality_pct_of_baseline` is None unless the entries carry `baseline_scores`.
 
     Args:
         judge_scores: List of judge-score objects. Each object MUST contain
@@ -362,21 +363,17 @@ def aggregate_per_task_candidate(
             )
         bucket = buckets[(task_id, candidate)]
 
-        # v2 shape: nested candidate_scores / baseline_scores.
+        # v2 nests the answer's score under candidate_scores; v1 carries it flat.
+        # The gold score sits next to it in either shape.
         # `qualities` is expanded by `weight` so the list is sample-weighted —
         # median/mean/stdev over it reflect all N samples, not deduped groups.
-        if "candidate_scores" in js:
-            cs = js["candidate_scores"]
-            bucket["qualities"].extend([float(cs["mean_quality_score"])] * weight)
-            bucket["notes"].append(cs.get("notes", ""))
-            if "baseline_scores" in js and js["baseline_scores"] is not None:
-                bs = js["baseline_scores"]
-                bucket["baseline_qualities"].extend([float(bs["mean_quality_score"])] * weight)
-                bucket["baseline_notes"].append(bs.get("notes", ""))
-        else:
-            # v1 shape: flat scores/mean_quality_score/notes.
-            bucket["qualities"].extend([float(js["mean_quality_score"])] * weight)
-            bucket["notes"].append(js.get("notes", ""))
+        cs = js["candidate_scores"] if "candidate_scores" in js else js
+        bucket["qualities"].extend([float(cs["mean_quality_score"])] * weight)
+        bucket["notes"].append(cs.get("notes", ""))
+        gold = gold_score(js)
+        if gold is not None:
+            bucket["baseline_qualities"].extend([gold] * weight)
+            bucket["baseline_notes"].append(js["baseline_scores"].get("notes", ""))
 
         cell = (candidate, task_id, scenario_id)
         if cell not in consumed_cells:
@@ -466,6 +463,14 @@ def _sample_weight(suffix: str) -> int:
     if m:
         return max(1, int(m.group(1)))
     return 1
+
+
+def sample_count(item: dict) -> int:
+    """How many identical answers a judge-batch item stands for."""
+    count = item.get("sample_count")
+    if isinstance(count, int):
+        return max(1, count)
+    return _sample_weight("".join(str(item.get("item_id")).split("::")[3:4]))
 
 
 def winner_per_task(

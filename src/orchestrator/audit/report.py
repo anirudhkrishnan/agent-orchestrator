@@ -34,8 +34,9 @@ _GLYPH_WARN = "WARN"
 def _headline(effects: EffectsReport, quality: QualityReport) -> str:
     """Return the one-sentence headline.
 
-    Three cases:
+    Four cases:
       * Both X and Y available    → full sentence
+      * Some samples unscored     → cost claim only, name the slots
       * X but no Y (no samples)   → cost claim only, flag Y as TBD
       * Neither                   → diagnostic — usually empty window
     """
@@ -47,6 +48,14 @@ def _headline(effects: EffectsReport, quality: QualityReport) -> str:
             "**No traffic in this window** — the audit can't compute savings or "
             "drift. Verify the router is wired + writing telemetry, then "
             "re-run after the next batch of routed calls."
+        )
+
+    skipped = quality.not_fully_scored()
+    if skipped:
+        return (
+            f"**Reduced `{effects.frontier_model}` usage by {x_pct:.1f}%** "
+            f"(USD cost vs. counterfactual). Quality unverified: not every sample of "
+            f"{', '.join(f'`{s}`' for s in skipped)} has a score."
         )
 
     if y_pct is None:
@@ -218,30 +227,35 @@ def _format_quality_section(report: QualityReport) -> list[str]:
             "ok": _GLYPH_OK,
             "warn": _GLYPH_WARN,
             "rebake": _GLYPH_FAIL,
+            "unscored": "n/a",
             "unknown": "n/a",
             "no_samples": "n/a",
         }.get(s.alert, s.alert)
+        samples_str = (
+            f"{s.n_samples} of {s.n_samples + len(s.unscored_ids)}"
+            if s.unscored_ids else f"{s.n_samples}"
+        )
         current_str = (
             f"{s.mean_quality:.1f}" if s.n_samples else "—"
         )
         lines.append(
-            f"| `{s.slot}` | {s.n_samples} | {current_str} | {baseline_str} | "
+            f"| `{s.slot}` | {samples_str} | {current_str} | {baseline_str} | "
             f"{drift_str} | {alert_emoji} ({s.alert}) |"
         )
     lines.append("")
     # UNVERIFIED slots — 'unknown' (no baseline) and 'no_samples' both mean the
     # audit could NOT assess drift; finalize exits non-zero for them. Spell
     # that out so an "n/a" row can't be skim-read as healthy.
-    missing_baseline = [s for s in report.slots if s.alert == "unknown"]
-    for s in missing_baseline:
+    missing_baseline = report.missing_baseline()
+    for slot in missing_baseline:
         lines.append(
-            f"- **UNVERIFIED:** `{s.slot}` has no `quality_pct_of_judge` "
+            f"- **UNVERIFIED:** `{slot}` has no `quality_pct_of_judge` "
             f"baseline in routing.json — drift cannot be assessed. The slot "
             f"counts as unverified (non-zero exit), not healthy."
         )
     if missing_baseline:
         lines.append("")
-    if not any(s.n_samples for s in report.slots):
+    if not any(s.n_samples or s.unscored_ids for s in report.slots):
         lines.append(
             "_No judged samples for any slot yet. In a preliminary report this is "
             "normal: the judge step has not run. Otherwise check that your router "
@@ -282,7 +296,8 @@ def _format_recommendations(quality: QualityReport, correctness: CorrectnessRepo
     if unverified_slots:
         lines.append(
             f"- **UNVERIFIED:** {', '.join(f'`{s}`' for s in unverified_slots)} — "
-            f"no samples and/or no baseline to assess drift against. These are "
+            f"no samples, samples the judge skipped, or no baseline to assess drift "
+            f"against. These are "
             f"failures (`finalize` exits non-zero), not passes."
         )
     if not (rebake_slots or warn_slots or correctness_fails or unverified_slots):

@@ -29,10 +29,10 @@ Most of what this project set out to do now exists in maintained products. Look 
   cheaper setup that still meets your quality bar. You decide whether to use what the preview finds.
 
 This repo stays open for changes. It is a small offline kit that you can read end to end and run
-on local models. Its distinctive part is the integrity gate: `finalize` refuses to report scores
-that look copied, or that credit an empty answer. The kit writes the routing table but does not
-route live calls. Your app has to read the table, call the model, and log its own calls so that the
-audit can check them.
+on local models. Its distinctive part is the integrity gate: `finalize` refuses to report a run
+where the judge skipped an answer, where scores look copied, or where an empty answer got credit.
+The kit writes the routing table but does not route live calls. Your app has to read the table, call
+the model, and log its own calls so that the audit can check them.
 
 ## What is this?
 
@@ -73,9 +73,12 @@ puts first:
 
 **What it can compare:** the bundled runner calls local [Ollama](https://ollama.com) models only.
 To compare a hosted model too, collect its answers yourself, have the judge score them, and pass
-that run to `orchestrator-tiered` as the second folder (`examples/example-run-frontier` shows the
-format). That step recognises only Claude Sonnet and Haiku; it skips any other hosted model
-without a warning. The judge can be any model behind an OpenAI-compatible endpoint.
+that run to `orchestrator-tiered` as the second folder. `examples/example-run-frontier` shows the
+format: `judge-batch.json` holds the answers, each with its own `item_id`, `candidate` (the model),
+`task_id`, `scenario_id` and `candidate_output` (the answer); `judge-scores.json` holds one score per
+`item_id`. The bundled judge also needs `quality_dimensions`, `task_description` and `scenario_input`
+with each answer. The tiered step uses only Claude Sonnet and Haiku; it leaves out any other hosted
+model and names it. The judge can be any model behind an OpenAI-compatible endpoint.
 
 ## Table of contents
 
@@ -126,15 +129,16 @@ orchestrator-eval run --tasks data/evaluation/tasks-example.yaml \
 # Phase 2 — the judge writes gold baselines, then scores candidates.
 #            Use the bundled reference judge (see "Bring your own judge"), or your own.
 orchestrator-eval init-baselines  <run-dir>
-#   → edit <run-dir>/baselines.json: fill in each empty gold answer before prepare-batch
+#   → edit <run-dir>/baselines.json: fill in every gold answer (prepare-batch stops if one is empty)
 orchestrator-eval prepare-batch   <run-dir> --judge <judge-model>
 python -m orchestrator.judge_adapter <run-dir> --model <judge-model>   # or bring your own
 
 # Phase 3 — finalize: REPORT.md + a routing block to paste into data/routing.json.
-#            Runs the score-integrity gate; REFUSES to finalize stamped/empty-scored runs.
+#            Runs the score-integrity gate; REFUSES a run with skipped answers, copied scores
+#            or points for an empty answer.
 orchestrator-eval finalize <run-dir>
 
-# Tiered routing table (`dry-run`, above, prints the savings):
+# Tiered routing table, behind the same gate (`dry-run`, above, prints the savings):
 orchestrator-tiered build-table <run-dir-oss> <run-dir-frontier> --out data/routing-tiered.json
 
 # Audit a deployment later (`finalize` exits non-zero when a task needs a re-bake or can't be verified):
@@ -214,11 +218,11 @@ shipped example data (shortened: the full report has one more column and a line 
 
 ```
 ingest_pipeline (11 calls):
-| Mode                    | Cost-weighted savings | Delegated quality | Worst slot | Tiers 0/1/2 |
-|-------------------------|----------------------:|------------------:|-----------:|-------------|
-| Tiered (balance)        |                 64.5% |     96.9% (n=8)   |    96.0%   |   3 / 3 / 5 |
-| Frontier-only (quality) |                 55.4% |     97.5% (n=8)   |    96.0%   |   3 / 8 / 0 |
-| OSS-only (max savings)  |                 45.8% |     97.2% (n=5)   |    96.0%   |   6 / 0 / 5 |
+| Mode                        | Cost-weighted savings | Delegated quality | Worst slot | Tiers 0/1/2 |
+|-----------------------------|----------------------:|------------------:|-----------:|-------------|
+| Tiered (quality + cost)     |                 64.5% |     96.9% (n=8)   |    96.0%   |   3 / 3 / 5 |
+| Frontier-only (max quality) |                 55.4% |     97.5% (n=8)   |    96.0%   |   3 / 8 / 0 |
+| OSS-only (max savings)      |                 45.8% |     97.2% (n=5)   |    96.0%   |   6 / 0 / 5 |
 ```
 
 The example scores are made up to show the format, so these savings are not a result. For measured
@@ -235,7 +239,7 @@ the tool picks a tier per task rather than forcing everything cheap.
 [audit] INCOMPLETE SCOPE — refusing to run         → exit 3   (a slot was never measured)
 [audit] VERDICT: correctness FAILED                → exit 3   (no calls, wrong model, many errors)
 [audit] RE-BAKE recommended for: document_qa       → exit 4   (fell below your re-bake line)
-[audit] VERDICT: unverified slots                  → exit 5   (couldn't actually verify)
+[audit] VERDICT: unverified slots                  → exit 5   (no samples, no baseline or a missing score)
 ```
 
 (Exit `2` means setup is incomplete — e.g. the judge step hasn't produced its scores
@@ -274,12 +278,12 @@ answers and scores candidates. Two options:
    (`OPENAI_BASE_URL=http://localhost:11434/v1`). No extra install needed — it uses the
    bundled `httpx` dependency.
 2. **Your own / an agent:** the protocol is just files. After `prepare-batch`, a judge reads
-   `judge-batch.json` and writes `judge-scores.json` (one score object per item). Any agent or
-   script that follows that contract works; the `instructions_for_judge` field in
-   `judge-batch.json` gives the exact shape.
+   `judge-batch.json` and writes `judge-scores.json` (one score object per item, with its `item_id`
+   copied unchanged). Any agent or script that follows that contract works; the
+   `instructions_for_judge` field in `judge-batch.json` gives the exact shape.
 
 Either way, `finalize` runs the **score-integrity gate** on the result, so a lazy or broken
-judge can't slip stamped/empty scores through.
+judge can't slip skipped answers or stamped/empty scores through.
 
 One honest limitation: the judge sits outside the *candidate* pool, but the gold baselines
 are judge-authored **and** judge-scored — they are the denominator of `% of judge`. Every
@@ -335,22 +339,28 @@ unfit model behind a green checkmark. So the framework is designed to **distrust
 outputs**, and was hardened by an adversarial self-review against one failure class in
 particular: **silent wrongness at the seams.** What's built in:
 
-- **Score-integrity gate** — `finalize` *refuses* to produce a report if distinct candidate
-  outputs receive suspiciously identical scores (the signature of recycled/"stamped" judging)
-  or if an empty model output was scored as real quality. Stamping becomes un-shippable.
+- **Score-integrity gate** — `finalize` *refuses* to produce a report if an answer has no score of
+  its own, if distinct candidate outputs receive suspiciously identical scores (the signature of
+  recycled/"stamped" judging), if every gold answer only repeats the score of the answer next to it,
+  or if an empty model output was scored as real quality. It looks for recycled scores in the whole
+  run and in each model on its own, once there are five scenarios with answers that differ from try
+  to try; with fewer it says that it can't. `gate-check` and both `orchestrator-tiered` commands run
+  the same check. The audit counts a task as unverified if the judge skipped one of its live answers,
+  but doesn't look for recycled scores. `finalize` and the tiered commands have a flag
+  `--skip-integrity` that turns the check off and says so on screen; no other setting lets a missing
+  score through.
 - **Completeness gate** — an audit/verdict cannot pass while any in-scope task is unmeasured.
   No "100% on the subset we happened to measure."
 - **Honest exit codes** — the audit returns non-zero on quality below your re-bake line,
   incomplete scope, *or* "couldn't actually verify"; the bake-off runner reports per-sample error
   counts and exits non-zero when every call failed; the reference judge retries, tallies its
-  failures, and exits non-zero if it could not score a candidate answer — so automation can't read
-  a silent pass.
+  failures, and exits non-zero if it could not score an answer — so automation can't read a silent
+  pass.
 - **Sample-weighted median, not a mislabeled mean**; **worst-case** quality reported next to
   the average so a single bad slot can't hide; unknown/unpriced models flagged rather than
   silently counted as savings.
-- **Fail-closed**: a missing file or an unmeasured task never counts as a pass, and an unpriced
-  model never counts as a saving. One gap: neither `finalize` nor `gate-check` notices an answer
-  that the judge skipped, so check that every item in `judge-batch.json` has a score.
+- **Fail-closed**: a missing file, a missing score or an unmeasured task never counts as a pass,
+  and an unpriced model never counts as a saving.
 
 The design rationale behind these gates is written up in
 [`docs/DESIGN-PRINCIPLES.md`](docs/DESIGN-PRINCIPLES.md).

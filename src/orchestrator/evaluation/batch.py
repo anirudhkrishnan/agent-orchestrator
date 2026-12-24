@@ -25,12 +25,15 @@ v2 additions:
 from __future__ import annotations
 
 import json
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
+from .integrity import as_text, cell_key, first_few
 from .runner import CandidateRun
+from .scoring import sample_count
 from .tasks import QualityDimension
 
 
@@ -116,6 +119,17 @@ class BaselinesFile(BaseModel):
             "still needs to fill in."
         ),
     )
+
+    @field_validator("baselines", mode="before")
+    @classmethod
+    def _answers_as_text(cls, tasks: object) -> object:
+        """null is an empty answer, and an answer given as JSON is kept as its text."""
+        if not isinstance(tasks, dict):
+            return tasks
+        return {
+            tid: {sid: as_text(ans) for sid, ans in scns.items()} if isinstance(scns, dict) else scns
+            for tid, scns in tasks.items()
+        }
 
 
 # --- Instructions ---------------------------------------------------------
@@ -327,6 +341,73 @@ def init_baselines_skeleton(
     return p
 
 
+def missing_gold_answers(run_dir: Path) -> tuple[list[str], int]:
+    """The run's scenarios that baselines.json has no answer for, and how many scenarios there are.
+
+    A blank answer counts as missing. Without a baselines.json nothing is missing:
+    scoring without gold answers is a valid choice.
+    """
+    baselines = _load_baselines(run_dir)
+    if baselines is None:
+        return [], 0
+    scenarios = [
+        (task["id"], scn["id"]) for task in _load_manifest(run_dir)["tasks"] for scn in task["scenarios"]
+    ]
+    answers = baselines.baselines
+    missing = [f"{tid}/{sid}" for tid, sid in scenarios if not answers.get(tid, {}).get(sid, "").strip()]
+    return missing, len(scenarios)
+
+
+def has_gold_answers(run_dir: Path) -> bool:
+    """True if judge-batch.json or baselines.json holds a gold answer."""
+    batch_path = run_dir / "judge-batch.json"
+    items = json.loads(batch_path.read_text()).get("items", []) if batch_path.exists() else []
+    if any(as_text(item.get("baseline_output")).strip() for item in items):
+        return True
+    baselines = _load_baselines(run_dir)
+    return baselines is not None and any(
+        ans.strip() for scns in baselines.baselines.values() for ans in scns.values()
+    )
+
+
+def _read_json(path: Path) -> object:
+    try:
+        return json.loads(path.read_text())
+    except ValueError as e:  # no JSON, or no UTF-8 text
+        raise ValueError(f"{path.name} is not valid JSON ({e}). Have it written again.") from e
+
+
+def load_judged_run(run_dir: Path) -> tuple[list, list]:
+    """The items of judge-batch.json and the entries of judge-scores.json.
+
+    Raises ValueError if they can't be compared: a file is no JSON or has another
+    shape, or the batch lacks an answer that the runner collected.
+    """
+    batch, scores = _read_json(run_dir / "judge-batch.json"), _read_json(run_dir / "judge-scores.json")
+    items = batch.get("items") if isinstance(batch, dict) else None
+    if not items or not isinstance(items, list):
+        raise ValueError('judge-batch.json holds no items. It must be an object with a list "items".')
+    if not scores or not isinstance(scores, list):
+        raise ValueError("judge-scores.json holds no scores. It must be a list, one entry per answer.")
+
+    if (run_dir / "manifest.json").exists():  # the runner's folder, not one made by hand
+        in_batch: Counter[tuple[str, str, str] | None] = Counter()
+        for item in items:
+            if isinstance(item, dict):
+                in_batch[cell_key(item)] += sample_count(item)
+        left_out: list[str] = []
+        for run in _load_runs_from_dir(run_dir):
+            cell = (run.candidate, run.task_id, run.scenario_id)
+            if in_batch[cell] < (len(run.samples) or 1):
+                left_out.append("::".join(cell))
+        if left_out:
+            raise ValueError(
+                f"judge-batch.json lacks collected answers of {first_few(left_out)}. "
+                f"Re-run prepare-batch and have the judge score what is new."
+            )
+    return items, scores
+
+
 def prepare_judge_batch(
     run_dir: Path,
     *,
@@ -365,10 +446,10 @@ def prepare_judge_batch(
     if baselines is not None:
         for tid, scn_map in baselines.baselines.items():
             for sid, ans in scn_map.items():
-                # Skip empty strings — those are unfilled skeleton slots; we
+                # Skip blank strings — those are unfilled skeleton slots; we
                 # don't want to push them into the judge batch as if they
                 # were real baselines.
-                if ans:
+                if ans.strip():
                     baseline_index[(tid, sid)] = ans
 
     runs = _load_runs_from_dir(run_dir)

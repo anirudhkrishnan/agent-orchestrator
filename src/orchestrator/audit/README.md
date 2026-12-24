@@ -40,9 +40,11 @@ and answers three questions worth asking every week.
    `max_samples_per_slot`), hands them to the frontier judge in an
    interactive session, compares the resulting mean quality to the
    bake-off baseline in `routing.json`, and classifies each slot as
-   `ok` / `warn` / `rebake` / `unknown` / `no_samples` per the per-app
-   thresholds. `unknown` and `no_samples` are treated as *unverified* —
-   they produce a non-zero `finalize` exit, never a silent pass.
+   `ok` / `warn` / `rebake` / `unscored` / `unknown` / `no_samples` per the
+   per-app thresholds. `unscored` (the judge skipped a sample), `unknown`
+   (no baseline) and `no_samples` are treated as *unverified* — they
+   produce a non-zero `finalize` exit, never a silent pass. The audit does
+   not look for copied scores or for points on an empty answer.
 
 ## The completeness rule
 
@@ -198,7 +200,8 @@ Every audit report opens with one sentence, for example:
 > call(s) in the window.
 
 If you skim nothing else, this is the number. Everything else in
-the report exists to defend / refine that single claim.
+the report exists to defend / refine that single claim. While a sample
+still lacks its score, the sentence claims no quality.
 
 ## Adding the audit to a new app
 

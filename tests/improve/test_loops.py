@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -105,8 +106,48 @@ def test_guard_fails_closed_on_disjoint_item_ids(tmp_path: Path):
     scores = [{"item_id": f"other::task::scn-{k}::sample-0",
                "candidate_scores": {"mean_quality_score": 80.0}} for k in range(5)]
     (rd / "judge-scores.json").write_text(json.dumps(scores))
-    with pytest.raises(IntegrityGateError, match="match"):
+    with pytest.raises(IntegrityGateError, match="UNMATCHED: 5 item_id"):
         require_integrity(rd)
+
+
+def test_guard_fails_closed_on_an_id_that_is_not_text(tmp_path: Path):
+    rd = tmp_path / "run"
+    _honest(rd)
+    scores = json.loads((rd / "judge-scores.json").read_text())
+    scores[0]["item_id"] = ["x"]
+    (rd / "judge-scores.json").write_text(json.dumps(scores))
+    with pytest.raises(IntegrityGateError, match="UNSCORED: 1 answer"):
+        require_integrity(rd)
+
+
+def test_guard_names_the_whole_folder(tmp_path: Path):
+    """Two folders may both be called "latest"."""
+    rd = tmp_path / "oss" / "latest"
+    _stamped(rd)
+    with pytest.raises(IntegrityGateError, match=re.escape(str(rd))):
+        require_integrity(rd)
+
+
+def test_guard_fails_closed_when_the_batch_lacks_a_collected_answer(tmp_path: Path):
+    rd = tmp_path / "run"
+    _honest(rd)
+    (rd / "manifest.json").write_text("{}")  # the runner collected this folder
+    (rd / "m").mkdir()
+    (rd / "m" / "late.json").write_text(json.dumps({
+        "candidate": "ollama/late", "task_id": "summary_synthesis", "scenario_id": "scn-0",
+        "output_text": "x", "latency_ms": 1, "error": None, "completed_at": "2026-06-15T00:00:00Z",
+    }))
+    with pytest.raises(IntegrityGateError, match="ollama/late::summary_synthesis::scn-0"):
+        require_integrity(rd)
+
+
+def test_guard_ignores_other_files_in_a_folder_made_by_hand(tmp_path: Path):
+    """Someone who collects answers by hand may well keep the raw replies next to them."""
+    rd = tmp_path / "run"
+    _honest(rd)
+    (rd / "raw").mkdir()
+    (rd / "raw" / "reply.json").write_text('{"id": "msg-1"}')
+    require_integrity(rd)  # no raise
 
 
 def test_guard_fails_closed_on_corrupt_json(tmp_path: Path):
@@ -137,6 +178,19 @@ def test_guard_degenerate_state_is_not_overridable(tmp_path: Path):
     _honest(rd)
     (rd / "judge-scores.json").write_text("[]")
     with pytest.raises(IntegrityGateError):
+        require_integrity(rd, allow_override=True)
+
+
+def test_guard_blocks_a_run_with_a_skipped_answer(tmp_path: Path):
+    rd = tmp_path / "run"
+    _honest(rd)
+    scores = json.loads((rd / "judge-scores.json").read_text())
+    skipped = scores.pop()["item_id"]
+    (rd / "judge-scores.json").write_text(json.dumps(scores))
+    with pytest.raises(IntegrityGateError, match=skipped):
+        require_integrity(rd)
+    # A human can confirm that equal scores are genuine, but not supply a score.
+    with pytest.raises(IntegrityGateError, match=skipped):
         require_integrity(rd, allow_override=True)
 
 

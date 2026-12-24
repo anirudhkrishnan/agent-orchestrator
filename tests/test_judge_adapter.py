@@ -13,6 +13,7 @@ import httpx
 import pytest
 
 from orchestrator import judge_adapter
+from orchestrator.improve.guard import IntegrityGateError, require_integrity
 from orchestrator.judge_adapter import JudgeError, _parse_scores, main
 
 # --- fixtures / helpers ------------------------------------------------------
@@ -145,6 +146,8 @@ def test_final_failure_tallies_tags_and_exits_nonzero(tmp_path, monkeypatch, no_
     assert "judge error" in entry["candidate_scores"]["notes"]
     err = capsys.readouterr().err
     assert "1/1 items FAILED" in err
+    assert "remove its judge_error tag" in err  # else a score filled in by hand never counts
+    assert "add baseline_scores" not in err
     assert "do NOT finalize" in err
 
 
@@ -155,6 +158,16 @@ def test_allow_errors_flag_exits_zero_on_failures(tmp_path, monkeypatch, no_slee
     assert _run(run_dir, "--allow-errors") == 0
     [entry] = _read_scores(run_dir)
     assert entry["judge_error"] is True
+
+
+def test_finalize_gate_stops_on_what_the_judge_failed_on(tmp_path, monkeypatch, no_sleep):
+    """The adapter says "do NOT finalize"; the gate enforces it, whatever flag was used."""
+    monkeypatch.setattr(judge_adapter.httpx, "post", ScriptedPost([_error_response(503)] * 3))
+    run_dir = _make_run_dir(tmp_path)
+    _run(run_dir, "--allow-errors")
+    [item] = json.loads((run_dir / "judge-batch.json").read_text())["items"]
+    with pytest.raises(IntegrityGateError, match=item["item_id"]):
+        require_integrity(run_dir)
 
 
 def test_non_retryable_status_fails_without_retry(tmp_path, monkeypatch, no_sleep):
@@ -177,13 +190,17 @@ def test_baseline_failure_omits_baseline_scores_and_warns(tmp_path, monkeypatch,
     ])
     monkeypatch.setattr(judge_adapter.httpx, "post", post)
     run_dir = _make_run_dir(tmp_path, baseline=True)
-    assert _run(run_dir) == 0  # baseline failure degrades, doesn't fail the run
+    assert _run(run_dir) == 1  # `finalize` stops on a gold answer without a score
     [entry] = _read_scores(run_dir)
     assert "baseline_scores" not in entry
     assert "judge_error" not in entry
     err = capsys.readouterr().err
     assert "WARNING" in err
     assert "baseline_scores omitted" in err
+    assert "1 gold answer(s) FAILED" in err
+    assert "add baseline_scores to every item of its scenario" in err
+    assert "remove its judge_error tag" not in err  # nothing is tagged here
+    assert "Next: orchestrator-eval finalize" not in err
     assert "100" not in json.dumps(entry)  # nothing fabricated anywhere
 
 
@@ -292,15 +309,25 @@ def test_no_json_in_reply_raises_judge_error():
         _parse_scores("I cannot score this, sorry.", DIMS)
 
 
-def test_more_than_half_dimensions_missing_raises_judge_error():
-    with pytest.raises(JudgeError, match="missing 2/2"):
+def test_reply_without_any_of_the_dimensions_raises_judge_error():
+    with pytest.raises(JudgeError, match="accuracy: None, coverage: None"):
         _parse_scores('{"scores": {"unrelated": 50}, "notes": ""}', DIMS)
 
 
-def test_half_or_fewer_missing_dimensions_scores_zero():
-    """Exactly half missing is tolerated (clamped to 0), not a judge error."""
-    parsed = _parse_scores('{"scores": {"accuracy": 80}, "notes": ""}', DIMS)
-    assert parsed["scores"] == {"accuracy": 80, "coverage": 0}
+@pytest.mark.parametrize("over", ["100.5", "105", '"110"'])
+def test_a_little_over_100_counts_as_100(over):
+    """Judges do this for an answer that beats the gold answer."""
+    reply = f'{{"scores": {{"accuracy": {over}, "coverage": 80}}, "notes": ""}}'
+    assert _parse_scores(reply, DIMS)["scores"] == {"accuracy": 100, "coverage": 80}
+
+
+@pytest.mark.parametrize("coverage", ["", "null", '"n/a"', "-1", "111", "950", "true"])
+def test_dimension_without_a_score_raises_judge_error(coverage):
+    """Regression: it became a 0 (950 a 100), so an answer could look worse than it
+    is. On a gold answer, every model's `% of judge` looked better."""
+    coverage = coverage and f', "coverage": {coverage}'
+    with pytest.raises(JudgeError, match="0 to 100 for coverage: "):
+        _parse_scores(f'{{"scores": {{"accuracy": 80{coverage}}}, "notes": ""}}', DIMS)
 
 
 def test_unparseable_reply_is_retried_then_succeeds(tmp_path, monkeypatch, no_sleep):
@@ -333,6 +360,33 @@ def test_audit_shaped_batch_exits_2_with_message(tmp_path, monkeypatch, capsys):
     assert post.calls == []  # rejected before any judge call
     err = capsys.readouterr().err
     assert "audit batch" in err
+
+
+def test_batch_made_by_hand_without_quality_dimensions_exits_2_with_message(tmp_path, capsys):
+    """The gate needs only the answers. This judge has to know what to score them on."""
+    run_dir = _make_run_dir(tmp_path, items=[
+        {"item_id": "q-1", "candidate": "m", "task_id": "t", "scenario_id": "s", "candidate_output": "x"}
+    ])
+    assert _run(run_dir) == 2
+    err = capsys.readouterr().err
+    assert "q-1" in err
+    assert "quality_dimensions" in err
+    assert not (run_dir / "judge-scores.json").exists()
+
+
+@pytest.mark.parametrize("collected_by_the_runner", [True, False])
+def test_next_step_fits_the_folder(tmp_path, monkeypatch, no_sleep, capsys, collected_by_the_runner):
+    """`finalize` can't read a folder made by hand: it has no manifest.json."""
+    monkeypatch.setattr(judge_adapter.httpx, "post", ScriptedPost([
+        _ok_response({"accuracy": 90, "coverage": 80})
+    ]))
+    run_dir = _make_run_dir(tmp_path)
+    if collected_by_the_runner:
+        (run_dir / "manifest.json").write_text("{}")
+    assert _run(run_dir) == 0
+    err = capsys.readouterr().err
+    assert ("orchestrator-eval finalize" in err) is collected_by_the_runner
+    assert ("orchestrator-tiered" in err) is not collected_by_the_runner
 
 
 def test_missing_batch_file_exits_2(tmp_path, capsys):

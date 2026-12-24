@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import jsonschema
+import pytest
 
 from orchestrator.audit.correctness import check_scope_completeness
 from orchestrator.evaluation.report import generate_report
@@ -155,6 +156,10 @@ def _seed_full_run_with_baselines(tmp_path: Path) -> Path:
         },
     ]
     (run_dir / "judge-scores.json").write_text(json.dumps(judge_scores))
+    (run_dir / "baselines.json").write_text(json.dumps({
+        "judge_name": "frontier-judge", "produced_at": "2026-06-15T01:06:00+00:00",
+        "baselines": {"entity_extraction": {"s1": "the gold answer"}},
+    }))
     return run_dir
 
 
@@ -341,6 +346,16 @@ def test_suggested_routing_block_can_be_pasted_as_it_is(tmp_path: Path):
 
 
 # --- v2 (with baseline) tests --------------------------------------------
+
+
+@pytest.mark.parametrize("notes", [None, ["a", "b"], 7])
+def test_generate_report_takes_notes_that_are_not_text(tmp_path: Path, notes):
+    """The gate looks at scores only, so odd notes must not stop the report."""
+    run_dir = _seed_full_run_with_baselines(tmp_path)
+    scores = json.loads((run_dir / "judge-scores.json").read_text())
+    scores[0]["candidate_scores"]["notes"] = notes
+    (run_dir / "judge-scores.json").write_text(json.dumps(scores))
+    assert "86.0" in generate_report(run_dir).read_text()
 
 
 def test_generate_report_includes_baseline_column_when_present(tmp_path: Path):
